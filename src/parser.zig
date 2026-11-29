@@ -105,20 +105,21 @@ pub const EdnsParams = struct {
         return res;
     }
 
-    /// 将 `options_raw` 中除已结构化的 `ECS(8)` 与 `COOKIE(10)` 之外的其余原始 TLV（连同已设置的 `extra_options`）合并拷入 `out_buf`，
-    /// 返回已填入 `extra_options` 且清空 `options_raw` 的新 `Edns` 副本，供代理/转发器在释放原请求缓冲后重编码。
+    /// 将 `options_raw` 中除已结构化的 `ECS(8)` 与 `COOKIE(10)` 之外的其余原始 TLV（连同已设置的 `extra_options`），
+    /// 以及 `ecs.address` 与 `cookie.server` 一并拷入 `out_buf`，彻底脱离原请求报文缓冲区。
+    /// 返回已更新全部切片引用并清空 `options_raw` 的新 `Edns` 副本，供代理/转发器在释放或复用原请求缓冲后重编码
+    /// （只需保证 `out_buf` 存活至 `Builder.setEdns` / `addOptRecord` 返回）。
     pub fn withPreservedOptions(self: EdnsParams, out_buf: []u8) Error!EdnsParams {
         var res = self;
         res.preserve_raw_options = false;
         res.options_raw = "";
-        if (self.options_raw.len == 0 and self.extra_options.len == 0) return res;
         var wpos: usize = 0;
         if (self.options_raw.len > 0) {
             var it = self.optionsIterator();
             while (try it.next()) |opt| {
                 if (opt.code == .ECS or opt.code == .COOKIE) continue;
                 const need = 4 + opt.data.len;
-                if (wpos + need > out_buf.len) return Error.BufferTooSmall;
+                if (need > out_buf.len - wpos) return Error.BufferTooSmall;
                 mem.writeInt(u16, out_buf[wpos..][0..2], @backingInt(opt.code), .big);
                 mem.writeInt(u16, out_buf[wpos + 2 ..][0..2], @intCast(opt.data.len), .big);
                 @memcpy(out_buf[wpos + 4 ..][0..opt.data.len], opt.data);
@@ -126,7 +127,7 @@ pub const EdnsParams = struct {
             }
         }
         if (self.extra_options.len > 0) {
-            if (wpos + self.extra_options.len > out_buf.len) return Error.BufferTooSmall;
+            if (self.extra_options.len > out_buf.len - wpos) return Error.BufferTooSmall;
             if (wpos != 0 or out_buf.ptr != self.extra_options.ptr) {
                 mem.copyForwards(u8, out_buf[wpos..][0..self.extra_options.len], self.extra_options);
             }
@@ -138,6 +139,24 @@ pub const EdnsParams = struct {
             if (self.cookie != null and extra.has_cookie) return Error.MalformedCookie;
         }
         res.extra_options = out_buf[0..wpos];
+        if (res.ecs) |*ecs| {
+            if (ecs.address.len > out_buf.len - wpos) return Error.BufferTooSmall;
+            const dst = out_buf[wpos..][0..ecs.address.len];
+            if (ecs.address.len > 0 and dst.ptr != ecs.address.ptr) {
+                mem.copyForwards(u8, dst, ecs.address);
+            }
+            ecs.address = dst;
+            wpos += ecs.address.len;
+        }
+        if (res.cookie) |*cookie| {
+            if (cookie.server.len > out_buf.len - wpos) return Error.BufferTooSmall;
+            const dst = out_buf[wpos..][0..cookie.server.len];
+            if (cookie.server.len > 0 and dst.ptr != cookie.server.ptr) {
+                mem.copyForwards(u8, dst, cookie.server);
+            }
+            cookie.server = dst;
+            wpos += cookie.server.len;
+        }
         return res;
     }
 
@@ -256,6 +275,7 @@ pub const MessageParser = struct {
         if (self.pos >= self.buffer.len) return null;
 
         const name_pos = self.pos;
+        errdefer self.pos = name_pos;
         try self.skipName();
         const end_name = self.pos;
 
@@ -279,6 +299,7 @@ pub const MessageParser = struct {
         if (self.pos >= self.buffer.len) return null;
 
         const name_pos = self.pos;
+        errdefer self.pos = name_pos;
         try self.skipName();
         const end_name = self.pos;
 
@@ -324,6 +345,8 @@ pub const MessageParser = struct {
     }
 
     pub fn skipQuestions(self: *MessageParser, count: usize) !void {
+        const saved_pos = self.pos;
+        errdefer self.pos = saved_pos;
         var remaining = count;
         while (remaining > 0) : (remaining -= 1) {
             if ((try self.nextQuestion()) == null) return error.PacketTooShort;
@@ -331,6 +354,8 @@ pub const MessageParser = struct {
     }
 
     pub fn skipResourceRecords(self: *MessageParser, count: usize) !void {
+        const saved_pos = self.pos;
+        errdefer self.pos = saved_pos;
         var remaining = count;
         while (remaining > 0) : (remaining -= 1) {
             if ((try self.nextRR()) == null) return error.PacketTooShort;
@@ -339,6 +364,8 @@ pub const MessageParser = struct {
 
     /// 跳过 Answer / Authority 等非附加区资源记录，同时按 RFC 6891 §6.1.1 拒绝混入其中的 OPT 记录。
     pub fn skipNonAdditionalRecords(self: *MessageParser, count: usize) Error!void {
+        const saved_pos = self.pos;
+        errdefer self.pos = saved_pos;
         var remaining = count;
         while (remaining > 0) : (remaining -= 1) {
             const rr = (try self.nextRR()) orelse return error.PacketTooShort;
@@ -527,6 +554,7 @@ pub const MessageParser = struct {
     ///
     /// - OPT（类型 41）不是普通 RR：返回 `error.UseEdns`，分流到 `findEdns` / `Edns.fromOpt`。
     /// - 保留类 `0` / `65535` 与伪类 `ANY(255)` / `NONE(254)`（RFC 6895 §3.2）不承载常规数据 RDATA：返回 `error.InvalidClass`。
+    /// - 如需解析 RFC 2136 UPDATE 报文的 PREREQUISITE / UPDATE 分区记录，请显式调用 `parseUpdateRData`。
     pub fn parseRData(self: *const MessageParser, rr: ResourceRecord) Error!RData {
         try self.checkBufferBounds();
         if (rr.rtype == .OPT) return error.UseEdns;
@@ -534,6 +562,17 @@ pub const MessageParser = struct {
             return error.InvalidClass;
         }
         return RData.parse(rr.rtype, self.buffer, rr.rdata_offset, rr.rdlength);
+    }
+
+    /// 解析 RFC 2136 动态更新报文（Opcode = UPDATE）中 PREREQUISITE（对应 Answer 区）
+    /// 与 UPDATE（对应 Authority 区）记录的 RDATA；ZONE 与 ADDITIONAL 分区仍请使用 `parseRData`。
+    ///
+    /// 允许伪类 `CLASS.NONE(254)` 与 `CLASS.ANY(255)`（保留类 `0` / `65535` 仍返回 `error.InvalidClass`）：
+    /// - 携带具体 RDATA 的记录（常规数据类或 `CLASS.NONE` + 非空 RDATA）返回解析后的 `RData`；
+    /// - 空 RDATA 前提或批量删除记录（`CLASS.ANY` 或 `CLASS.NONE` + `rdlength == 0`）返回 `null`。
+    pub fn parseUpdateRData(self: *const MessageParser, rr: ResourceRecord) Error!?RData {
+        try self.checkBufferBounds();
+        return RData.parseUpdate(rr.rtype, rr.class, self.buffer, rr.rdata_offset, rr.rdlength);
     }
 };
 
@@ -636,19 +675,21 @@ test "MessageParser parse resource record" {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 127, 0, 0, 1 }, rr.rdata);
 }
 
-test "MessageParser label too long error" {
+test "MessageParser reserved label type returns MalformedName" {
     var packet: [200]u8 = undefined;
     @memset(packet[0..12], 0);
 
-    // Label 长度 64 (超过 RFC 限制 63)
-    var pos: usize = 12;
-    packet[pos] = 64; // 标签长度
-    @memset(packet[pos + 1 ..][0..64], 'a');
-    pos += 65;
-    packet[pos] = 0; // 结束符
+    // 0x40 (64) 与 0x80 (128) 为保留/扩展标签类型，非普通超长标签
+    for ([_]u8{ 0x40, 0x80 }) |tag| {
+        var pos: usize = 12;
+        packet[pos] = tag;
+        @memset(packet[pos + 1 ..][0..64], 'a');
+        pos += 65;
+        packet[pos] = 0; // 结束符
 
-    var parser = MessageParser.init(packet[0..pos]);
-    try std.testing.expectError(error.LabelTooLong, parser.nextQuestion());
+        var parser = MessageParser.init(packet[0..pos]);
+        try std.testing.expectError(error.MalformedName, parser.nextQuestion());
+    }
 }
 
 test "MessageParser name too long error" {
@@ -773,15 +814,15 @@ test "MessageParser rejects compression pointer into the header" {
 }
 
 test "MessageParser skipName validates the name behind a pointer" {
-    // 指针目标处（更早偏移 13，紧随根名 12..13 之后）是超长标签：只跳过不展开会放行。
+    // 指针目标处（更早偏移 12）是保留标签类型 0x40：只跳过不展开会放行。
     var packet: [96]u8 = @splat(0);
-    packet[12] = 64; // 偏移 12 处为非法标签长度（>63）
+    packet[12] = 0x40; // 偏移 12 处为保留/扩展标签类型
     // 偏移 80 处放置指向更早偏移 12 的压缩指针
     packet[80] = 0xC0;
     packet[81] = 12;
     var parser = MessageParser.init(&packet);
     parser.pos = 80;
-    try std.testing.expectError(error.LabelTooLong, parser.nextQuestion());
+    try std.testing.expectError(error.MalformedName, parser.nextQuestion());
 
     // 指针成环或前向跳转同样必须在 skip 阶段被拒，而不是靠下游兜底。
     var loop: [32]u8 = undefined;
@@ -1391,4 +1432,78 @@ test "MessageParser parses large 48KB multi-hop chained-compression packet (>120
     }
     try std.testing.expectEqual(@as(usize, 3003), count);
     try parser.expectEnd();
+}
+
+test "MessageParser rolls back pos on truncated question/RR and misplaced OPT (#27)" {
+    // 1. nextQuestion 在名字完整但缺少 4 字节 QTYPE/QCLASS 时回滚 pos
+    var q_trunc: [16]u8 = @splat(0);
+    q_trunc[12] = 0; // root
+    var qp = MessageParser.init(q_trunc[0..15]); // 仅剩 2 字节（不足 4 字节）
+    try std.testing.expectError(error.PacketTooShort, qp.nextQuestion());
+    try std.testing.expectEqual(@as(usize, 12), qp.pos);
+
+    // 2. nextRR 在名字完整但 RDLENGTH 越界时回滚 pos
+    var rr_trunc: [24]u8 = @splat(0);
+    rr_trunc[12] = 0; // root
+    mem.writeInt(u16, rr_trunc[13..15], @backingInt(Type.A), .big);
+    mem.writeInt(u16, rr_trunc[15..17], 1, .big);
+    mem.writeInt(u16, rr_trunc[21..23], 4, .big); // 声称 4 字节但仅剩 1 字节
+    var rp = MessageParser.init(rr_trunc[0..24]);
+    try std.testing.expectError(error.PacketTooShort, rp.nextRR());
+    try std.testing.expectEqual(@as(usize, 12), rp.pos);
+
+    // 3. skipNonAdditionalRecords 第 2 条遇到错放 OPT 时回滚到调用前 pos
+    var mis: [48]u8 = @splat(0);
+    var p: usize = 12;
+    mis[p] = 0;
+    p += 1;
+    mem.writeInt(u16, mis[p..][0..2], @backingInt(Type.A), .big);
+    mem.writeInt(u16, mis[p + 2 ..][0..2], 1, .big);
+    mem.writeInt(u16, mis[p + 8 ..][0..2], 4, .big);
+    p += 14;
+    mis[p] = 0;
+    p += 1;
+    mem.writeInt(u16, mis[p..][0..2], @backingInt(Type.OPT), .big);
+    mem.writeInt(u16, mis[p + 2 ..][0..2], 1232, .big);
+    p += 10;
+    var mp = MessageParser.init(mis[0..p]);
+    try std.testing.expectError(error.MisplacedOptRecord, mp.skipNonAdditionalRecords(2));
+    try std.testing.expectEqual(@as(usize, 12), mp.pos);
+}
+
+test "MessageParser.parseUpdateRData supports RFC 2136 NONE/ANY while parseRData keeps rejecting them (#30)" {
+    var pkt: [32]u8 = @splat(0);
+    @memcpy(pkt[12..16], &[_]u8{ 192, 0, 2, 7 });
+    const parser = MessageParser.init(pkt[0..16]);
+
+    const del_a = ResourceRecord{
+        .name_pos = 12,
+        .name_end_pos = 13,
+        .rtype = .A,
+        .class = @backingInt(Class.NONE),
+        .ttl = 0,
+        .rdlength = 4,
+        .rdata = pkt[12..16],
+        .rdata_offset = 12,
+    };
+    try std.testing.expectError(error.InvalidClass, parser.parseRData(del_a));
+    const parsed_del = (try parser.parseUpdateRData(del_a)).?;
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 192, 0, 2, 7 }, &parsed_del.A);
+
+    const prereq_any = ResourceRecord{
+        .name_pos = 12,
+        .name_end_pos = 13,
+        .rtype = .A,
+        .class = @backingInt(Class.ANY),
+        .ttl = 0,
+        .rdlength = 0,
+        .rdata = "",
+        .rdata_offset = 16,
+    };
+    try std.testing.expectError(error.InvalidClass, parser.parseRData(prereq_any));
+    try std.testing.expect((try parser.parseUpdateRData(prereq_any)) == null);
+
+    // 报文长度边界检查与 parseRData 一致
+    const short_parser = MessageParser.init("short");
+    try std.testing.expectError(error.PacketTooShort, short_parser.parseUpdateRData(prereq_any));
 }

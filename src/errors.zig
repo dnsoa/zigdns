@@ -4,7 +4,7 @@ pub const Error = error{
     MalformedHeader, // TCP 帧声明长度 <12 字节，无法构成合法 DNS Header
     MalformedName,
     MalformedECS,
-    LabelTooLong,
+    LabelTooLong, // 表示格式域名单标签超过 63 字节（线格式高两位非零的保留/扩展标签归入 MalformedName）
     NameTooLong,
     InvalidRData,
     InvalidType,
