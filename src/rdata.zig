@@ -1,6 +1,7 @@
 const std = @import("std");
 const mem = std.mem;
 const Type = @import("types.zig").Type;
+const Class = @import("types.zig").Class;
 const OptionCode = @import("types.zig").OptionCode;
 const ECSData = @import("types.zig").ECSData;
 const CookieData = @import("types.zig").CookieData;
@@ -190,10 +191,11 @@ pub const CaaData = struct {
 
 /// SVCB/HTTPS RDATA（RFC 9460 §2.2）：SvcPriority(2) + TargetName + SvcParams。
 /// SVCB 与 HTTPS 共享线格式。SvcParams 为按 key 升序排列的 TLV 序列，此处零拷贝保留原始字节。
+/// AliasMode（`priority == 0`）解析时按 RFC 9460 §2.4.2 忽略所有 SvcParams，`params` 恒为空切片，调用方不要再读原始 TLV。
 pub const SvcbData = struct {
     priority: u16, // SvcPriority；0 表示 AliasMode
-    target: Name, // TargetName（RFC 9460 §2.2 规定不得压缩）
-    params: []const u8, // 原始 SvcParams（key 升序的 {key(2),len(2),value(len)} TLV）
+    target: Name, // TargetName（RFC 9460 §2.2 规定不得压缩；AliasMode 不得为根 "."）
+    params: []const u8, // ServiceMode 原始 SvcParams（key 升序的 {key(2),len(2),value(len)} TLV）；AliasMode 恒为空
 
     pub const Param = struct { key: u16, value: []const u8 };
 
@@ -221,7 +223,7 @@ pub const SvcbData = struct {
 
 /// 校验 SvcParams 原始字节（RFC 9460 §2.2 / §2.4.3 / §7）：各 TLV 恰好平铺、SvcParamKey
 /// 按数值严格递增去重，且知名键（mandatory/alpn/no-default-alpn/port/ipv4hint/ipv6hint）
-/// 符合规范值格式与自洽性要求（no-default-alpn 必须伴随 alpn）。空 params（AliasMode）合法。
+/// 符合规范值格式与自洽性要求（no-default-alpn 必须伴随 alpn）。空 params 合法（如无额外参数的 ServiceMode）。
 pub fn validateSvcParams(params: []const u8) !void {
     var pos: usize = 0;
     var prev_key: i32 = -1;
@@ -634,17 +636,24 @@ pub const RData = union(enum) {
                 } };
             },
             .SVCB, .HTTPS => {
-                // RFC 9460 §2.2: SvcPriority(2) + TargetName + SvcParams。
+                // RFC 9460 §2.2 / §2.4.2: SvcPriority(2) + TargetName + SvcParams。
                 if (data.len < 2) return error.InvalidRData;
                 const priority = mem.readInt(u16, data[0..2], .big);
                 var pos: usize = 2;
                 try advanceNameNoPointer(data, &pos); // TargetName 不得压缩（RFC 9460 §2.2）
-                // 校验 SvcParams：TLV 平铺 + key 严格递增去重（RFC 9460 §2.2）。
-                try validateSvcParams(data[pos..]);
+                const params: []const u8 = if (priority == 0) blk: {
+                    // RFC 9460 §2.4.2: AliasMode 的 TargetName 不得为根（"."），且接收方必须忽略 SvcParams。
+                    if (pos == 3) return error.InvalidRData;
+                    break :blk "";
+                } else blk: {
+                    // ServiceMode：校验 SvcParams（TLV 平铺、key 严格递增去重及知名键值规范，RFC 9460 §2.2 / §7）。
+                    try validateSvcParams(data[pos..]);
+                    break :blk data[pos..];
+                };
                 const svcb = SvcbData{
                     .priority = priority,
                     .target = Name{ .buffer = msg, .offset = rdata_offset + 2 },
-                    .params = data[pos..],
+                    .params = params,
                 };
                 return switch (rtype) {
                     .SVCB => RData{ .SVCB = svcb },
@@ -653,8 +662,8 @@ pub const RData = union(enum) {
                 };
             },
             .DNSKEY, .CDNSKEY => {
-                // RFC 4034 §2.1 / RFC 7344 §3.2: CDNSKEY 与 DNSKEY 线格式完全一致。
-                if (data.len < 4) return error.InvalidRData;
+                // RFC 4034 §2.1.2 / RFC 7344 §3.2: CDNSKEY 与 DNSKEY 线格式一致，Protocol 必须为 3。
+                if (data.len < 4 or data[2] != 3) return error.InvalidRData;
                 const key = DnskeyData{
                     .flags = mem.readInt(u16, data[0..2], .big),
                     .protocol = data[2],
@@ -770,6 +779,40 @@ pub const RData = union(enum) {
             // 保留值 0 / 65535 与 QTYPE / Meta-TYPE (128..255) 不属于数据 RR，返回 error.InvalidType。
             else => return if (rtype.isDataType()) error.UnknownType else error.InvalidType,
         };
+    }
+
+    /// 解析 RFC 2136 动态更新报文（Opcode = UPDATE）中 PREREQUISITE 与 UPDATE 分区记录的 RDATA。
+    /// 与普通 `parse` 不同，本入口显式接收 `class` 并允许伪类 `CLASS.NONE(254)` 与 `CLASS.ANY(255)`
+    /// （保留类 `0` / `65535` 仍返回 `error.InvalidClass`，`OPT(41)` 仍返回 `error.UseEdns`）：
+    /// - 常规数据类（如 `IN`）：与 `parse` 相同，解析值相关前提（§2.4.2）或新增记录（§2.5.1）；
+    /// - `CLASS.NONE` + `rdlength > 0`：按 `parse` 解析待删除单条记录的 RDATA（§2.5.4，不支持 `TYPE.ANY`）；
+    /// - `CLASS.NONE` + `rdlength == 0`：RRset 不存在前提（§2.4.3）或名称未使用前提（§2.4.5，`TYPE.ANY`），返回 `null`；
+    /// - `CLASS.ANY`：RRset 存在性前提（§2.4.1）、名称已使用前提（§2.4.4）、删除 RRset（§2.5.2）或删除全部记录（§2.5.3），
+    ///   仅允许数据 RR 类型或 `TYPE.ANY` 且 `rdlength` 必须为 0（否则返回 `error.InvalidRData`），成功返回 `null`。
+    pub fn parseUpdate(
+        rtype: Type,
+        class: u16,
+        msg: []const u8,
+        rdata_offset: usize,
+        rdlength: u16,
+    ) Error!?RData {
+        if (rdata_offset > msg.len or rdlength > msg.len - rdata_offset) return error.PacketTooShort;
+        if (rtype == .OPT) return error.UseEdns;
+        if (Class.isDataClass(class)) {
+            return try parse(rtype, msg, rdata_offset, rdlength);
+        }
+        if (class == @backingInt(Class.ANY)) {
+            if (!rtype.isDataType() and rtype != .ANY) return error.InvalidType;
+            if (rdlength != 0) return error.InvalidRData;
+            return null;
+        }
+        if (class == @backingInt(Class.NONE)) {
+            if (!rtype.isDataType() and rtype != .ANY) return error.InvalidType;
+            if (rdlength == 0) return null;
+            if (rtype == .ANY) return error.InvalidRData;
+            return try parse(rtype, msg, rdata_offset, rdlength);
+        }
+        return error.InvalidClass;
     }
 };
 
@@ -1289,11 +1332,11 @@ test "NSEC/TypeBitmap/CAA/keyTag enforce RFC 4034 and RFC 8659 constraints" {
 }
 
 test "RData.advanceName bounds wire scan to rdlength without reading into next RR" {
-    // 报文完整，但第一条 CNAME 的 rdlength=2 截断了 "\x03com\x00"，后面紧跟字节 0x40（原本会误报 LabelTooLong）
+    // 报文完整，但第一条 CNAME 的 rdlength=2 截断了 "\x03com\x00"，后面紧跟字节 0x40（原本会误报 MalformedName）
     var msg: [32]u8 = @splat(0);
     msg[20] = 3;
     msg[21] = 'c';
-    msg[22] = 64; // 下一条记录中的字节，不应被本条 RDATA 读取
+    msg[22] = 0x40; // 下一条记录中的字节，不应被本条 RDATA 读取
     try std.testing.expectError(error.InvalidRData, RData.parse(.CNAME, &msg, 20, 2));
 }
 
@@ -1315,7 +1358,7 @@ test "RData.advanceName agrees with NameCursor on pointer/limit validation" {
     @memcpy(msg_loop[20..22], "\xC0\x0C"); // 互指成环
 
     var msg_bad_lbl: [32]u8 = @splat(0);
-    msg_bad_lbl[12] = 64; // 指针目标处标签 >63
+    msg_bad_lbl[12] = 0x40; // 指针目标处为保留/扩展标签类型
     @memcpy(msg_bad_lbl[20..22], "\xC0\x0C");
 
     // 255（合法）与 256（超长）通过压缩指针展开
@@ -1465,4 +1508,101 @@ test "RData.parse supports CDS, CDNSKEY, DNAME, HINFO, SSHFP, and TLSA" {
     try std.testing.expectEqual(@as(u8, 3), tlsa.TLSA.usage);
     try std.testing.expectEqualSlices(u8, "\x11\x22\x33", tlsa.TLSA.cert_data);
     try std.testing.expectError(error.InvalidRData, RData.parse(.TLSA, "\x03\x01\x01", 0, 3));
+}
+
+test "RData.parse enforces SVCB/HTTPS AliasMode rules (RFC 9460 §2.4.2)" {
+    const hdr: [12]u8 = @splat(0);
+    // 1. AliasMode TargetName 为根 "." -> 必须拒绝
+    for ([_]Type{ .SVCB, .HTTPS }) |t| {
+        const root_alias = "\x00\x00\x00"; // priority=0, target="."
+        try std.testing.expectError(error.InvalidRData, RData.parse(t, root_alias, 0, root_alias.len));
+        const root_alias_with_params = "\x00\x00\x00\x00\x03\x00\x02\x01\xbb";
+        try std.testing.expectError(error.InvalidRData, RData.parse(t, root_alias_with_params, 0, root_alias_with_params.len));
+    }
+
+    // 2. AliasMode 携带乱序/截断/合法 SvcParams -> 接收方必须忽略参数，记录本身成功且 params 为空
+    const alias_bad_order = hdr ++ "\x00\x00\x05alias\x07example\x00" ++ "\x00\x02\x00\x00\x00\x01\x00\x00";
+    const rd1 = try RData.parse(.HTTPS, alias_bad_order, 12, alias_bad_order.len - 12);
+    try std.testing.expectEqual(@as(u16, 0), rd1.HTTPS.priority);
+    try std.testing.expectEqual(@as(usize, 0), rd1.HTTPS.params.len);
+    var nbuf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("alias.example", try rd1.HTTPS.target.str(&nbuf));
+
+    const alias_trunc_tlv = hdr ++ "\x00\x00\x05alias\x07example\x00" ++ "\xff";
+    const rd2 = try RData.parse(.SVCB, alias_trunc_tlv, 12, alias_trunc_tlv.len - 12);
+    try std.testing.expectEqual(@as(usize, 0), rd2.SVCB.params.len);
+    try std.testing.expectEqualStrings("alias.example", try rd2.SVCB.target.str(&nbuf));
+
+    const alias_valid_params = hdr ++ "\x00\x00\x05alias\x07example\x00" ++ "\x00\x03\x00\x02\x01\xbb";
+    const rd3 = try RData.parse(.HTTPS, alias_valid_params, 12, alias_valid_params.len - 12);
+    try std.testing.expectEqual(@as(usize, 0), rd3.HTTPS.params.len);
+
+    // 3. ServiceMode 仍允许根 "." TargetName 并严格校验 SvcParams
+    const svc_root_ok = hdr ++ "\x00\x01\x00\x00\x03\x00\x02\x01\xbb";
+    const rd4 = try RData.parse(.HTTPS, svc_root_ok, 12, svc_root_ok.len - 12);
+    try std.testing.expectEqualStrings(".", try rd4.HTTPS.target.str(&nbuf));
+    try std.testing.expectEqual(@as(usize, 6), rd4.HTTPS.params.len);
+
+    const svc_bad = "\x00\x01\x00\x00\x02\x00\x00\x00\x01\x00\x00";
+    try std.testing.expectError(error.InvalidRData, RData.parse(.HTTPS, svc_bad, 0, svc_bad.len));
+}
+
+test "RData.parse rejects DNSKEY/CDNSKEY with protocol != 3 (RFC 4034 §2.1.2)" {
+    for ([_]Type{ .DNSKEY, .CDNSKEY }) |t| {
+        for ([_]u8{ 0, 1, 2, 4, 255 }) |bad_proto| {
+            const rdata = [_]u8{ 0x01, 0x00, bad_proto, 0x08, 'A', 'B', 'C', 'D' };
+            try std.testing.expectError(error.InvalidRData, RData.parse(t, &rdata, 0, rdata.len));
+        }
+        // protocol == 3 允许空公钥（算法长度由调用方校验）
+        const empty_key = "\x01\x00\x03\x08";
+        const rd = try RData.parse(t, empty_key, 0, empty_key.len);
+        const key = if (t == .DNSKEY) rd.DNSKEY else rd.CDNSKEY;
+        try std.testing.expectEqual(@as(u8, 3), key.protocol);
+        try std.testing.expectEqual(@as(usize, 0), key.public_key.len);
+    }
+}
+
+test "RData.parseUpdate handles RFC 2136 CLASS NONE/ANY prerequisites and updates" {
+    const c_in = @backingInt(Class.IN);
+    const c_none = @backingInt(Class.NONE);
+    const c_any = @backingInt(Class.ANY);
+
+    // 1. CLASS NONE 删除单条 A / TXT（RFC 2136 §2.5.4）
+    const a_rd = (try RData.parseUpdate(.A, c_none, &[_]u8{ 192, 0, 2, 1 }, 0, 4)).?;
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 192, 0, 2, 1 }, &a_rd.A);
+    const txt_rd = (try RData.parseUpdate(.TXT, c_none, "\x05hello", 0, 6)).?;
+    var it = txt_rd.TXT.iterator();
+    try std.testing.expectEqualStrings("hello", (try it.next()).?);
+    try std.testing.expect((try it.next()) == null);
+    // 畸形 RDATA 仍返回 InvalidRData
+    try std.testing.expectError(error.InvalidRData, RData.parseUpdate(.A, c_none, "\x01\x02", 0, 2));
+
+    // 2. CLASS ANY 的 RRset 存在性前提 / 删除 RRset / 名称已使用前提（RFC 2136 §2.4.1 / §2.4.4 / §2.5.2 / §2.5.3）
+    try std.testing.expect((try RData.parseUpdate(.A, c_any, "", 0, 0)) == null);
+    try std.testing.expect((try RData.parseUpdate(.TXT, c_any, "", 0, 0)) == null);
+    try std.testing.expect((try RData.parseUpdate(.ANY, c_any, "", 0, 0)) == null);
+    // 未知数据 RR 类型（RFC 3597）在 rdlength == 0 时同样允许作为存在性前提
+    try std.testing.expect((try RData.parseUpdate(@fromBackingInt(99), c_any, "", 0, 0)) == null);
+    // CLASS ANY 携带非空 RDATA 非法
+    try std.testing.expectError(error.InvalidRData, RData.parseUpdate(.A, c_any, "\x01\x02\x03\x04", 0, 4));
+    try std.testing.expectError(error.InvalidRData, RData.parseUpdate(.ANY, c_any, "\x00", 0, 1));
+
+    // 3. CLASS NONE 的空 RDATA 前提（§2.4.3 RRset 不存在 / §2.4.5 名称未使用）
+    try std.testing.expect((try RData.parseUpdate(.A, c_none, "", 0, 0)) == null);
+    try std.testing.expect((try RData.parseUpdate(.ANY, c_none, "", 0, 0)) == null);
+    try std.testing.expectError(error.InvalidRData, RData.parseUpdate(.ANY, c_none, "\x00", 0, 1));
+
+    // 4. 常规数据类走标准校验（不允许 TYPE ANY 或 A 记录空 RDATA）
+    const in_a = (try RData.parseUpdate(.A, c_in, &[_]u8{ 1, 2, 3, 4 }, 0, 4)).?;
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4 }, &in_a.A);
+    try std.testing.expectError(error.InvalidRData, RData.parseUpdate(.A, c_in, "", 0, 0));
+    try std.testing.expectError(error.InvalidType, RData.parseUpdate(.ANY, c_in, "", 0, 0));
+
+    // 5. 保留类、OPT 与非 ANY 的 Meta-TYPE 仍被拒绝
+    try std.testing.expectError(error.InvalidClass, RData.parseUpdate(.A, 0, "", 0, 0));
+    try std.testing.expectError(error.InvalidClass, RData.parseUpdate(.A, 0xFFFF, "", 0, 0));
+    try std.testing.expectError(error.UseEdns, RData.parseUpdate(.OPT, c_any, "", 0, 0));
+    try std.testing.expectError(error.InvalidType, RData.parseUpdate(.AXFR, c_any, "", 0, 0));
+    try std.testing.expectError(error.InvalidType, RData.parseUpdate(.TSIG, c_none, "", 0, 0));
+    try std.testing.expectError(error.PacketTooShort, RData.parseUpdate(.A, c_any, "", 1, 0));
 }

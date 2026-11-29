@@ -43,6 +43,8 @@ pub const SectionParser = struct {
 
     pub fn nextQuestion(self: *SectionParser) Error!?Question {
         if (self.qd_rem == 0) return null;
+        const saved_pos = self.parser.pos;
+        errdefer self.parser.pos = saved_pos;
         const q = (try self.parser.nextQuestion()) orelse return error.PacketTooShort;
         self.qd_rem -= 1;
         return q;
@@ -50,6 +52,8 @@ pub const SectionParser = struct {
 
     pub fn skipQuestions(self: *SectionParser) Error!void {
         if (self.qd_rem == 0) return;
+        const saved_pos = self.parser.pos;
+        errdefer self.parser.pos = saved_pos;
         try self.parser.skipQuestions(self.qd_rem);
         self.qd_rem = 0;
     }
@@ -57,6 +61,8 @@ pub const SectionParser = struct {
     pub fn nextAnswer(self: *SectionParser) Error!?ResourceRecord {
         if (self.qd_rem != 0) return error.InvalidRecordOrder;
         if (self.an_rem == 0) return null;
+        const saved_pos = self.parser.pos;
+        errdefer self.parser.pos = saved_pos;
         const rr = (try self.parser.nextRR()) orelse return error.PacketTooShort;
         if (rr.rtype == .OPT) return error.MisplacedOptRecord;
         self.an_rem -= 1;
@@ -66,6 +72,8 @@ pub const SectionParser = struct {
     pub fn skipAnswers(self: *SectionParser) Error!void {
         if (self.qd_rem != 0) return error.InvalidRecordOrder;
         if (self.an_rem == 0) return;
+        const saved_pos = self.parser.pos;
+        errdefer self.parser.pos = saved_pos;
         try self.parser.skipNonAdditionalRecords(self.an_rem);
         self.an_rem = 0;
     }
@@ -73,6 +81,8 @@ pub const SectionParser = struct {
     pub fn nextAuthority(self: *SectionParser) Error!?ResourceRecord {
         if (self.qd_rem != 0 or self.an_rem != 0) return error.InvalidRecordOrder;
         if (self.ns_rem == 0) return null;
+        const saved_pos = self.parser.pos;
+        errdefer self.parser.pos = saved_pos;
         const rr = (try self.parser.nextRR()) orelse return error.PacketTooShort;
         if (rr.rtype == .OPT) return error.MisplacedOptRecord;
         self.ns_rem -= 1;
@@ -82,6 +92,8 @@ pub const SectionParser = struct {
     pub fn skipAuthorities(self: *SectionParser) Error!void {
         if (self.qd_rem != 0 or self.an_rem != 0) return error.InvalidRecordOrder;
         if (self.ns_rem == 0) return;
+        const saved_pos = self.parser.pos;
+        errdefer self.parser.pos = saved_pos;
         try self.parser.skipNonAdditionalRecords(self.ns_rem);
         self.ns_rem = 0;
     }
@@ -89,6 +101,8 @@ pub const SectionParser = struct {
     pub fn nextAdditional(self: *SectionParser) Error!?ResourceRecord {
         if (self.qd_rem != 0 or self.an_rem != 0 or self.ns_rem != 0) return error.InvalidRecordOrder;
         if (self.ar_rem == 0) return null;
+        const saved_pos = self.parser.pos;
+        errdefer self.parser.pos = saved_pos;
         const rr = (try self.parser.nextRR()) orelse return error.PacketTooShort;
         if (rr.rtype == .OPT) {
             if (self.opt_edns != null) return error.MultipleOptRecords;
@@ -103,6 +117,14 @@ pub const SectionParser = struct {
 
     pub fn skipAdditionals(self: *SectionParser) Error!void {
         if (self.qd_rem != 0 or self.an_rem != 0 or self.ns_rem != 0) return error.InvalidRecordOrder;
+        const saved_pos = self.parser.pos;
+        const saved_ar = self.ar_rem;
+        const saved_opt = self.opt_edns;
+        errdefer {
+            self.parser.pos = saved_pos;
+            self.ar_rem = saved_ar;
+            self.opt_edns = saved_opt;
+        }
         while (try self.nextAdditional()) |_| {}
     }
 
@@ -113,6 +135,12 @@ pub const SectionParser = struct {
 
     pub fn parseRData(self: *const SectionParser, rr: ResourceRecord) Error!RData {
         return self.parser.parseRData(rr);
+    }
+
+    /// 解析 RFC 2136 UPDATE 报文中 PREREQUISITE（`nextAnswer`）与 UPDATE（`nextAuthority`）分区的 RDATA；
+    /// ADDITIONAL 分区（`nextAdditional`）仍请使用 `parseRData`（OPT 走 `edns()`）。
+    pub fn parseUpdateRData(self: *const SectionParser, rr: ResourceRecord) Error!?RData {
+        return self.parser.parseUpdateRData(rr);
     }
 
     pub fn formatNameAt(self: *const SectionParser, offset: usize, out_buf: []u8) Error![]const u8 {
@@ -497,7 +525,7 @@ pub const Message = struct {
 
         /// 写入单个 character-string（1 字节长度前缀 + 内容），内容须 ≤255 字节。
         fn writeCharString(self: *Builder, s: []const u8) !void {
-            if (s.len > 255) return Error.LabelTooLong;
+            if (s.len > 255) return Error.InvalidRData;
             try self.ensureCapacity(1 + s.len);
             self.buf[self.pos] = @intCast(s.len);
             @memcpy(self.buf[self.pos + 1 ..][0..s.len], s);
@@ -757,8 +785,7 @@ pub const Message = struct {
 
         /// 写入 CAA 记录（RFC 8659）。tag 须为 1..255 字节的 ASCII 字母数字，value 原样写入。
         pub fn addCAARecord(self: *Builder, name: []const u8, ttl: u32, flags: u8, tag: []const u8, value: []const u8) !void {
-            if (tag.len == 0) return Error.InvalidRData;
-            if (tag.len > 255) return Error.LabelTooLong;
+            if (tag.len == 0 or tag.len > 255) return Error.InvalidRData;
             for (tag) |c| {
                 if (!std.ascii.isAlphanumeric(c)) return Error.InvalidRData;
             }
@@ -782,18 +809,25 @@ pub const Message = struct {
             self.countRecord();
         }
 
-        /// 写入 SVCB 记录（RFC 9460）。target 不压缩；params 为预编码的 SvcParams 原始字节。
+        /// 写入 SVCB 记录（RFC 9460）。target 不压缩；AliasMode（priority == 0）拒绝根目标 "." 与非空 params，ServiceMode 校验 SvcParams。
         pub fn addSVCBRecord(self: *Builder, name: []const u8, ttl: u32, priority: u16, target: []const u8, params: []const u8) !void {
             return self.addSvcbLike(Type.SVCB, name, ttl, priority, target, params);
         }
 
-        /// 写入 HTTPS 记录（RFC 9460，与 SVCB 同格式）。target 不压缩；params 为原始字节。
+        /// 写入 HTTPS 记录（RFC 9460，与 SVCB 同格式）。target 不压缩；AliasMode（priority == 0）拒绝根目标 "." 与非空 params，ServiceMode 校验 SvcParams。
         pub fn addHTTPSRecord(self: *Builder, name: []const u8, ttl: u32, priority: u16, target: []const u8, params: []const u8) !void {
             return self.addSvcbLike(Type.HTTPS, name, ttl, priority, target, params);
         }
 
         fn addSvcbLike(self: *Builder, rtype: Type, name: []const u8, ttl: u32, priority: u16, target: []const u8, params: []const u8) !void {
-            try validateSvcParams(params); // RFC 9460 §2.2 / §7: key 严格递增去重、TLV 平铺且知名值格式合法
+            if (priority == 0) {
+                // RFC 9460 §2.4.2: AliasMode 不得使用根目标 "."，且不得携带非空 SvcParams。
+                if (params.len != 0 or target.len == 0 or mem.eql(u8, target, ".")) {
+                    return Error.InvalidRData;
+                }
+            } else {
+                try validateSvcParams(params); // RFC 9460 §2.2 / §7: key 严格递增去重、TLV 平铺且知名值格式合法
+            }
             const snap = self.snapshot();
             errdefer self.restore(snap);
             try self.beginDataRecord();
@@ -815,11 +849,11 @@ pub const Message = struct {
         }
 
         /// 写入 NSEC/NSEC3 类型位图（RFC 4034 §4.1.2）。types 须为严格升序去重——
-        /// 否则窗口分组与位图长度推算失效，会越界写并发出损坏位图，故先校验。
+        /// 否则窗口分组与位图长度推算失效，会越界写并发出损坏位图，故先校验并返回 InvalidRData。
         fn writeTypeBitmap(self: *Builder, types: []const u16) !void {
             if (types.len > 1) {
                 for (types[1..], types[0 .. types.len - 1]) |cur, prev| {
-                    if (cur <= prev) return Error.InvalidRecordOrder;
+                    if (cur <= prev) return Error.InvalidRData;
                 }
             }
             var i: usize = 0;
@@ -846,12 +880,14 @@ pub const Message = struct {
             }
         }
 
-        /// 写入 DNSKEY 记录（RFC 4034）。
+        /// 写入 DNSKEY 记录（RFC 4034；protocol 必须为 3）。
         pub fn addDNSKEYRecord(self: *Builder, name: []const u8, ttl: u32, flags: u16, protocol: u8, algorithm: u8, public_key: []const u8) !void {
             return self.addDnskeyLike(.DNSKEY, name, ttl, flags, protocol, algorithm, public_key);
         }
 
         fn addDnskeyLike(self: *Builder, rtype: Type, name: []const u8, ttl: u32, flags: u16, protocol: u8, algorithm: u8, public_key: []const u8) !void {
+            // RFC 4034 §2.1.2 / RFC 7344 §3.2: DNSKEY/CDNSKEY 的 Protocol 字段必须为 3。
+            if (protocol != 3) return Error.InvalidRData;
             const snap = self.snapshot();
             errdefer self.restore(snap);
             try self.beginDataRecord();
@@ -1869,7 +1905,9 @@ test "Message.Builder addTXTRecordStrings rejects segment over 255 bytes" {
     var builder = try Message.Builder.init(&buf);
     var big: [256]u8 = undefined;
     @memset(&big, 'a');
-    try std.testing.expectError(error.LabelTooLong, builder.addTXTRecordStrings("example.com", 60, &[_][]const u8{&big}));
+    try std.testing.expectError(error.InvalidRData, builder.addTXTRecordStrings("example.com", 60, &[_][]const u8{&big}));
+    try std.testing.expectError(error.InvalidRData, builder.addHINFORecord("example.com", 60, &big, "linux"));
+    try std.testing.expectError(error.InvalidRData, builder.addHINFORecord("example.com", 60, "x86", &big));
 }
 
 test "Message.Builder addRecordRaw writes unknown type verbatim (RFC 3597)" {
@@ -1932,7 +1970,7 @@ test "Message.Builder addCAARecord rejects empty/oversized tag" {
     try std.testing.expectError(error.InvalidRData, builder.addCAARecord("example.com", 3600, 0, "", "x"));
     var big: [256]u8 = undefined;
     @memset(&big, 'a');
-    try std.testing.expectError(error.LabelTooLong, builder.addCAARecord("example.com", 3600, 0, &big, "x"));
+    try std.testing.expectError(error.InvalidRData, builder.addCAARecord("example.com", 3600, 0, &big, "x"));
 }
 
 test "Message.Builder addSVCBRecord rejects out-of-order SvcParams (RFC 9460)" {
@@ -2035,10 +2073,28 @@ test "Message.Builder addRRSIGRecord keeps signer uncompressed (RFC 4034)" {
 test "Message.Builder addNSECRecord rejects unsorted types (guards OOB)" {
     var buf: [512]u8 = undefined;
     var builder = try Message.Builder.init(&buf);
-    // 未排序输入若不校验会越界写并发出损坏位图；必须报错。
-    try std.testing.expectError(error.InvalidRecordOrder, builder.addNSECRecord("example.com", 3600, "a.example.com", &[_]u16{ 47, 1 }));
+    // 未排序输入若不校验会越界写并发出损坏位图；属于 RDATA 输入非法，必须报 InvalidRData。
+    try std.testing.expectError(error.InvalidRData, builder.addNSECRecord("example.com", 3600, "a.example.com", &[_]u16{ 47, 1 }));
     // 重复类型同样非法（须严格升序）。
-    try std.testing.expectError(error.InvalidRecordOrder, builder.addNSECRecord("example.com", 3600, "a.example.com", &[_]u16{ 1, 1 }));
+    try std.testing.expectError(error.InvalidRData, builder.addNSECRecord("example.com", 3600, "a.example.com", &[_]u16{ 1, 1 }));
+    // NSEC3 同样返回 InvalidRData，不与分区状态机 InvalidRecordOrder 混用。
+    const sha1_hash: [20]u8 = @splat(1);
+    try std.testing.expectError(error.InvalidRData, builder.addNSEC3Record("example.com", 3600, .{
+        .hash_algorithm = 1,
+        .flags = 0,
+        .iterations = 0,
+        .salt = "",
+        .next_hashed_owner = &sha1_hash,
+        .types = &[_]u16{ 15, 1 },
+    }));
+    try std.testing.expectError(error.InvalidRData, builder.addNSEC3Record("example.com", 3600, .{
+        .hash_algorithm = 1,
+        .flags = 0,
+        .iterations = 0,
+        .salt = "",
+        .next_hashed_owner = &sha1_hash,
+        .types = &[_]u16{ 1, 1 },
+    }));
 }
 
 test "Message.Builder addNSECRecord writes type bitmap (RFC 4034)" {
@@ -3238,4 +3294,336 @@ test "withPreservedOptions retains pre-existing extra_options and flushFirstUnin
     // 人为破坏已写首名的长度字节使其跨过 b.pos，验证第二次写名触发 flushFirstUnindexed 安全返回
     b.buf[12] = 63;
     try b.addARecord("www.example.com", 60, .{ 1, 2, 3, 4 });
+}
+
+test "Edns.withPreservedOptions detaches ECS address and Server Cookie into out_buf (#25)" {
+    // 1. 含 ECS + Server Cookie + NSID TLV：拷贝后全部切片均落入 out_buf，覆写原请求缓冲再重编码无损
+    var buf: [512]u8 = undefined;
+    var b = try Message.Builder.init(&buf);
+    try b.addQuestion("example.com", .A, 1);
+    const server = [_]u8{ 9, 8, 7, 6, 5, 4, 3, 2 };
+    try b.setEdns(.{
+        .udp_payload_size = 1232,
+        .ecs = .{ .family = 1, .source_prefix = 24, .scope_prefix = 0, .address = &[_]u8{ 192, 0, 2 } },
+        .cookie = .{ .client = .{ 1, 2, 3, 4, 5, 6, 7, 8 }, .server = &server },
+        .extra_options = "\x00\x03\x00\x04nsid",
+    });
+    const pkt = b.finish(.{ .id = 1 });
+    const edns = (try (try Message.parse(pkt)).findEdns()).?;
+
+    var out: [128]u8 = undefined;
+    const out_start = @intFromPtr(&out);
+    const out_end = out_start + out.len;
+    const detached = try edns.withPreservedOptions(&out);
+
+    try std.testing.expect(std.mem.indexOf(u8, &out, "nsid") != null);
+    const ecs_ptr = @intFromPtr(detached.ecs.?.address.ptr);
+    const srv_ptr = @intFromPtr(detached.cookie.?.server.ptr);
+    try std.testing.expect(ecs_ptr >= out_start and ecs_ptr + detached.ecs.?.address.len <= out_end);
+    try std.testing.expect(srv_ptr >= out_start and srv_ptr + detached.cookie.?.server.len <= out_end);
+    try std.testing.expect(edns.ecs.?.address.ptr != detached.ecs.?.address.ptr);
+    try std.testing.expect(edns.cookie.?.server.ptr != detached.cookie.?.server.ptr);
+
+    // 复用/覆写原请求缓冲后再重编码，ECS、Server Cookie 与 NSID 均保持原值
+    @memset(&buf, 0xFF);
+    var b2 = try Message.Builder.init(&buf);
+    try b2.addQuestion("example.com", .A, 1);
+    try b2.setEdns(detached);
+    const pkt2 = b2.finish(.{ .id = 1, .qr = 1 });
+    const re_edns = (try (try Message.parse(pkt2)).findEdns()).?;
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 192, 0, 2 }, re_edns.ecs.?.address);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 }, &re_edns.cookie.?.client);
+    try std.testing.expectEqualSlices(u8, &server, re_edns.cookie.?.server);
+    var opt_it = re_edns.optionsIterator();
+    try std.testing.expectEqual(OptionCode.ECS, (try opt_it.next()).?.code);
+    try std.testing.expectEqual(OptionCode.COOKIE, (try opt_it.next()).?.code);
+    const nsid_opt = (try opt_it.next()).?;
+    try std.testing.expectEqual(OptionCode.NSID, nsid_opt.code);
+    try std.testing.expectEqualStrings("nsid", nsid_opt.data);
+    try std.testing.expect((try opt_it.next()) == null);
+
+    // 幂等性：对已脱离的副本再次传入同一 out_buf 不破坏内容
+    const detached_again = try detached.withPreservedOptions(&out);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 192, 0, 2 }, detached_again.ecs.?.address);
+    try std.testing.expectEqualSlices(u8, &server, detached_again.cookie.?.server);
+    try std.testing.expectEqualStrings("\x00\x03\x00\x04nsid", detached_again.extra_options);
+
+    // 2. 仅有 ECS + COOKIE、没有其它 TLV 时也必须脱离原缓冲
+    var buf_only: [256]u8 = undefined;
+    var b_only = try Message.Builder.init(&buf_only);
+    try b_only.setEdns(.{
+        .ecs = .{ .family = 1, .source_prefix = 24, .scope_prefix = 0, .address = &[_]u8{ 198, 51, 100 } },
+        .cookie = .{ .client = .{ 1, 2, 3, 4, 5, 6, 7, 8 }, .server = &server },
+    });
+    const pkt_only = b_only.finish(.{ .id = 2 });
+    const edns_only = (try (try Message.parse(pkt_only)).findEdns()).?;
+
+    // 缓冲装不下 ECS 地址或 Server Cookie 时均返回 BufferTooSmall
+    var small_for_ecs: [2]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, edns_only.withPreservedOptions(&small_for_ecs));
+    var small_for_cookie: [10]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, edns_only.withPreservedOptions(&small_for_cookie));
+
+    // 精确装下：3B ECS + 8B Server Cookie = 11B
+    var exact_buf: [11]u8 = undefined;
+    const det_only = try edns_only.withPreservedOptions(&exact_buf);
+    @memset(&buf_only, 0xAA);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 198, 51, 100 }, det_only.ecs.?.address);
+    try std.testing.expectEqualSlices(u8, &server, det_only.cookie.?.server);
+    try std.testing.expectEqual(@as(usize, 0), det_only.extra_options.len);
+
+    // 3. 手工构造（options_raw 与 extra_options 均为空）+ 客户端单向 Cookie（server.len == 0）精确适配
+    var tmp_addr = [_]u8{ 10, 20, 30 };
+    const manual = Edns{
+        .ecs = .{ .family = 1, .source_prefix = 24, .scope_prefix = 0, .address = &tmp_addr },
+        .cookie = .{ .client = .{ 8, 7, 6, 5, 4, 3, 2, 1 }, .server = "" },
+    };
+    var exact_ecs_only: [3]u8 = undefined;
+    const det_manual = try manual.withPreservedOptions(&exact_ecs_only);
+    @memset(&tmp_addr, 0);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 10, 20, 30 }, det_manual.ecs.?.address);
+    try std.testing.expectEqual(@as(usize, 0), det_manual.cookie.?.server.len);
+}
+
+test "Builder enforces SVCB/HTTPS AliasMode and DNSKEY/CDNSKEY protocol=3 (#26, #28)" {
+    var buf: [512]u8 = undefined;
+    var b = try Message.Builder.init(&buf);
+
+    // 1. AliasMode 拒绝根目标 "." / "" 与任何非空 SvcParams（含合法与畸形参数）
+    try std.testing.expectError(error.InvalidRData, b.addHTTPSRecord("example.com", 60, 0, ".", ""));
+    try std.testing.expectError(error.InvalidRData, b.addSVCBRecord("example.com", 60, 0, "", ""));
+    try std.testing.expectError(error.InvalidRData, b.addHTTPSRecord("example.com", 60, 0, "alias.example", "\x00\x03\x00\x02\x01\xbb"));
+    try std.testing.expectError(error.InvalidRData, b.addSVCBRecord("example.com", 60, 0, "alias.example", "\x00\x02\x00\x00\x00\x01\x00\x00"));
+    try std.testing.expectEqual(@as(usize, 12), b.pos); // 失败不污染状态
+
+    // AliasMode 非根目标 + 空参数允许，且支持含转义点标签 "\."（非根）
+    try b.addHTTPSRecord("example.com", 60, 0, "alias.example", "");
+    try b.addSVCBRecord("example.com", 60, 0, "\\.", "");
+    // ServiceMode 允许根目标 "." 与合法 SvcParams
+    try b.addHTTPSRecord("example.com", 60, 1, ".", "\x00\x03\x00\x02\x01\xbb");
+
+    // 2. DNSKEY / CDNSKEY 拒绝 protocol != 3；protocol == 3（含空公钥）正常构造；addRecordRaw 保持不透明透传
+    try std.testing.expectError(error.InvalidRData, b.addDNSKEYRecord("example.com", 60, 256, 1, 8, "ABCD"));
+    try std.testing.expectError(error.InvalidRData, b.addCDNSKEYRecord("example.com", 60, 257, 0, 8, "ABCD"));
+    try b.addDNSKEYRecord("example.com", 60, 256, 3, 8, "");
+    try b.addCDNSKEYRecord("example.com", 60, 257, 3, 8, "ABCD");
+    try b.addRecordRaw("raw.example.com", @backingInt(Type.DNSKEY), 1, 60, "\x01\x00\x01\x08ABCD");
+
+    const pkt = b.finish(.{ .id = 1, .qr = 1, .aa = 1 });
+    var secs = (try Message.parse(pkt)).sections();
+    var nbuf: [256]u8 = undefined;
+
+    const rd_alias = try secs.parseRData((try secs.nextAnswer()).?);
+    try std.testing.expectEqual(@as(u16, 0), rd_alias.HTTPS.priority);
+    try std.testing.expectEqualStrings("alias.example", try rd_alias.HTTPS.target.str(&nbuf));
+    try std.testing.expectEqual(@as(usize, 0), rd_alias.HTTPS.params.len);
+
+    const rd_dot_lbl = try secs.parseRData((try secs.nextAnswer()).?);
+    try std.testing.expectEqualStrings("\\.", try rd_dot_lbl.SVCB.target.str(&nbuf));
+
+    const rd_svc = try secs.parseRData((try secs.nextAnswer()).?);
+    try std.testing.expectEqual(@as(u16, 1), rd_svc.HTTPS.priority);
+    try std.testing.expectEqualStrings(".", try rd_svc.HTTPS.target.str(&nbuf));
+
+    const rd_dk = try secs.parseRData((try secs.nextAnswer()).?);
+    try std.testing.expectEqual(@as(u8, 3), rd_dk.DNSKEY.protocol);
+    try std.testing.expectEqual(@as(usize, 0), rd_dk.DNSKEY.public_key.len);
+
+    const rd_cdk = try secs.parseRData((try secs.nextAnswer()).?);
+    try std.testing.expectEqual(@as(u8, 3), rd_cdk.CDNSKEY.protocol);
+
+    // 透传写入的 protocol=1 原始 DNSKEY 在解析端被拒
+    const raw_dk_rr = (try secs.nextAnswer()).?;
+    try std.testing.expectError(error.InvalidRData, secs.parseRData(raw_dk_rr));
+    try secs.expectEnd();
+}
+
+test "SectionParser rolls back pos and remaining counts on OPT / section failures (#27)" {
+    // 1. Additional OPT TLV 畸形：nextAdditional 与 skipAdditionals 均不消费记录，pos/ar_rem 保持不变
+    var pkt: [32]u8 = @splat(0);
+    mem.writeInt(u16, pkt[10..12], 1, .big); // AR=1
+    pkt[12] = 0; // root
+    mem.writeInt(u16, pkt[13..15], @backingInt(Type.OPT), .big);
+    mem.writeInt(u16, pkt[15..17], 1232, .big);
+    mem.writeInt(u16, pkt[21..23], 3, .big); // rdlength=3，但总长只有 24 字节或 TLV 头不足 4 字节
+
+    const msg = try Message.parse(pkt[0..26]);
+    var secs = msg.sections();
+    const pos_before = secs.parser.pos;
+    try std.testing.expectError(error.InvalidRData, secs.nextAdditional());
+    try std.testing.expectEqual(pos_before, secs.parser.pos);
+    try std.testing.expectEqual(@as(u16, 1), secs.ar_rem);
+    try std.testing.expect(secs.edns() == null);
+    // 可继续用同一 SectionParser 复现原始错误
+    try std.testing.expectError(error.InvalidRData, secs.skipAdditionals());
+    try std.testing.expectEqual(pos_before, secs.parser.pos);
+    try std.testing.expectEqual(@as(u16, 1), secs.ar_rem);
+
+    // 2. Additional 非根 OPT owner 失败同样回滚
+    var bad_owner: [32]u8 = @splat(0);
+    mem.writeInt(u16, bad_owner[10..12], 1, .big);
+    bad_owner[12] = 1;
+    bad_owner[13] = 'a';
+    bad_owner[14] = 0;
+    mem.writeInt(u16, bad_owner[15..17], @backingInt(Type.OPT), .big);
+    mem.writeInt(u16, bad_owner[17..19], 1232, .big);
+    var secs_owner = (try Message.parse(bad_owner[0..25])).sections();
+    try std.testing.expectError(error.MalformedName, secs_owner.nextAdditional());
+    try std.testing.expectEqual(@as(usize, 12), secs_owner.parser.pos);
+    try std.testing.expectEqual(@as(u16, 1), secs_owner.ar_rem);
+
+    // 3. Additional 含 2 条 OPT：第 1 条合法、第 2 条触发 MultipleOptRecords -> skipAdditionals 完整回滚 pos/ar_rem/opt_edns
+    var dup_opt: [48]u8 = @splat(0);
+    mem.writeInt(u16, dup_opt[10..12], 2, .big); // AR=2
+    var p: usize = 12;
+    inline for (.{ 1232, 4096 }) |sz| {
+        dup_opt[p] = 0;
+        p += 1;
+        mem.writeInt(u16, dup_opt[p..][0..2], @backingInt(Type.OPT), .big);
+        mem.writeInt(u16, dup_opt[p + 2 ..][0..2], sz, .big);
+        p += 10;
+    }
+    var secs_dup = (try Message.parse(dup_opt[0..p])).sections();
+    try std.testing.expectError(error.MultipleOptRecords, secs_dup.skipAdditionals());
+    try std.testing.expectEqual(@as(usize, 12), secs_dup.parser.pos);
+    try std.testing.expectEqual(@as(u16, 2), secs_dup.ar_rem);
+    try std.testing.expect(secs_dup.edns() == null);
+    // 逐条读：第 1 条成功，第 2 条失败且回滚到第 2 条起点（ar_rem 留 1，不会把下一条算丢）
+    _ = (try secs_dup.nextAdditional()).?;
+    const pos_second = secs_dup.parser.pos;
+    try std.testing.expectError(error.MultipleOptRecords, secs_dup.nextAdditional());
+    try std.testing.expectEqual(pos_second, secs_dup.parser.pos);
+    try std.testing.expectEqual(@as(u16, 1), secs_dup.ar_rem);
+    try std.testing.expectError(error.MultipleOptRecords, secs_dup.nextAdditional());
+
+    // 4. Answer 与 Authority 区：第 1 条正常 A、第 2 条错放 OPT -> skip* 与 next* 均不出现 pos/计数分叉
+    inline for (.{ Section.answer, Section.authority }) |sec| {
+        var mis: [64]u8 = @splat(0);
+        if (sec == .answer) {
+            mem.writeInt(u16, mis[6..8], 2, .big); // AN=2
+        } else {
+            mem.writeInt(u16, mis[8..10], 2, .big); // NS=2
+        }
+        var mp: usize = 12;
+        // 第 1 条合法 A
+        mis[mp] = 0;
+        mp += 1;
+        mem.writeInt(u16, mis[mp..][0..2], @backingInt(Type.A), .big);
+        mem.writeInt(u16, mis[mp + 2 ..][0..2], 1, .big);
+        mem.writeInt(u16, mis[mp + 8 ..][0..2], 4, .big);
+        mp += 14;
+        // 第 2 条错放 OPT
+        mis[mp] = 0;
+        mp += 1;
+        mem.writeInt(u16, mis[mp..][0..2], @backingInt(Type.OPT), .big);
+        mem.writeInt(u16, mis[mp + 2 ..][0..2], 1232, .big);
+        mp += 10;
+
+        var sp = (try Message.parse(mis[0..mp])).sections();
+        if (sec == .answer) {
+            try std.testing.expectError(error.MisplacedOptRecord, sp.skipAnswers());
+            try std.testing.expectEqual(@as(usize, 12), sp.parser.pos);
+            try std.testing.expectEqual(@as(u16, 2), sp.an_rem);
+            _ = (try sp.nextAnswer()).?;
+            const pos2 = sp.parser.pos;
+            try std.testing.expectError(error.MisplacedOptRecord, sp.nextAnswer());
+            try std.testing.expectEqual(pos2, sp.parser.pos);
+            try std.testing.expectEqual(@as(u16, 1), sp.an_rem);
+            try std.testing.expectError(error.MisplacedOptRecord, sp.nextAnswer());
+        } else {
+            try std.testing.expectError(error.MisplacedOptRecord, sp.skipAuthorities());
+            try std.testing.expectEqual(@as(usize, 12), sp.parser.pos);
+            try std.testing.expectEqual(@as(u16, 2), sp.ns_rem);
+            _ = (try sp.nextAuthority()).?;
+            const pos2 = sp.parser.pos;
+            try std.testing.expectError(error.MisplacedOptRecord, sp.nextAuthority());
+            try std.testing.expectEqual(pos2, sp.parser.pos);
+            try std.testing.expectEqual(@as(u16, 1), sp.ns_rem);
+            try std.testing.expectError(error.MisplacedOptRecord, sp.nextAuthority());
+        }
+    }
+}
+
+test "RFC 2136 UPDATE packet parsing with parseUpdateRData vs normal parseRData (#30)" {
+    const Class = @import("types.zig").Class;
+    const Opcode = @import("types.zig").Opcode;
+
+    var buf: [512]u8 = undefined;
+    var b = try Message.Builder.init(&buf);
+    // ZONE 区（QDCOUNT=1）：example.com SOA IN
+    try b.addQuestion("example.com", .SOA, @backingInt(Class.IN));
+
+    // PREREQUISITE 区（ANCOUNT=4）：
+    // 1. RRset 存在性前提（值无关，CLASS ANY, TYPE A, RDLENGTH=0）
+    try b.addRecordRaw("www.example.com", @backingInt(Type.A), @backingInt(Class.ANY), 0, "");
+    // 2. 名称未使用前提（CLASS NONE, TYPE ANY, RDLENGTH=0）
+    try b.addRecordRaw("new.example.com", @backingInt(Type.ANY), @backingInt(Class.NONE), 0, "");
+    // 3. RRset 存在性前提（值相关，CLASS IN, TYPE A, RDLENGTH=4）
+    try b.addARecord("www.example.com", 0, .{ 192, 0, 2, 10 });
+    // 4. RRset 不存在前提（CLASS NONE, TYPE TXT, RDLENGTH=0）
+    try b.addRecordRaw("www.example.com", @backingInt(Type.TXT), @backingInt(Class.NONE), 0, "");
+
+    // UPDATE 区（NSCOUNT=4）：
+    try b.setSection(.authority);
+    // 1. 删除指定 A 记录（CLASS NONE + 4B IPv4）
+    try b.addRecordRaw("www.example.com", @backingInt(Type.A), @backingInt(Class.NONE), 0, &[_]u8{ 192, 0, 2, 10 });
+    // 2. 删除指定 TXT 记录（CLASS NONE + character-string）
+    try b.addRecordRaw("www.example.com", @backingInt(Type.TXT), @backingInt(Class.NONE), 0, "\x06v=spf1");
+    // 3. 删除指定 CNAME（CLASS NONE + 指向偏移 12 "example.com" 的压缩指针）
+    try b.addRecordRaw("alias.example.com", @backingInt(Type.CNAME), @backingInt(Class.NONE), 0, "\x03www\xC0\x0C");
+    // 4. 删除整个 RRset（CLASS ANY + TYPE A + 空 RDATA）
+    try b.addRecordRaw("old.example.com", @backingInt(Type.A), @backingInt(Class.ANY), 0, "");
+
+    // ADDITIONAL 区（ARCOUNT=1）：OPT
+    try b.setEdns(.{ .udp_payload_size = 1232 });
+
+    const pkt = b.finish(.{ .id = 0x2136, .opcode = @backingInt(Opcode.UPDATE) });
+    const msg = try Message.parse(pkt);
+    try std.testing.expectEqual(@backingInt(Opcode.UPDATE), msg.header.opcode);
+
+    var secs = msg.sections();
+    const zone = (try secs.nextQuestion()).?;
+    try std.testing.expectEqual(Type.SOA, zone.qtype);
+    try std.testing.expectEqual(@backingInt(Class.IN), zone.qclass);
+
+    // PREREQUISITE 区
+    const pre1 = (try secs.nextAnswer()).?;
+    try std.testing.expectError(error.InvalidClass, secs.parseRData(pre1)); // 普通 parseRData 仍拒 CLASS ANY
+    try std.testing.expect((try secs.parseUpdateRData(pre1)) == null);
+
+    const pre2 = (try secs.nextAnswer()).?;
+    try std.testing.expectError(error.InvalidClass, secs.parseRData(pre2)); // 普通 parseRData 仍拒 CLASS NONE
+    try std.testing.expect((try secs.parseUpdateRData(pre2)) == null);
+
+    const pre3 = (try secs.nextAnswer()).?;
+    const pre3_rd = (try secs.parseUpdateRData(pre3)).?;
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 192, 0, 2, 10 }, &pre3_rd.A);
+
+    const pre4 = (try secs.nextAnswer()).?;
+    try std.testing.expect((try secs.parseUpdateRData(pre4)) == null);
+
+    // UPDATE 区
+    const up1 = (try secs.nextAuthority()).?;
+    try std.testing.expectError(error.InvalidClass, secs.parseRData(up1));
+    const up1_rd = (try secs.parseUpdateRData(up1)).?;
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 192, 0, 2, 10 }, &up1_rd.A);
+
+    const up2 = (try secs.nextAuthority()).?;
+    const up2_rd = (try secs.parseUpdateRData(up2)).?;
+    var txt_it = up2_rd.TXT.iterator();
+    try std.testing.expectEqualStrings("v=spf1", (try txt_it.next()).?);
+    try std.testing.expect((try txt_it.next()) == null);
+
+    const up3 = (try secs.nextAuthority()).?;
+    const up3_rd = (try secs.parseUpdateRData(up3)).?;
+    var nbuf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("www.example.com", try up3_rd.CNAME.str(&nbuf));
+
+    const up4 = (try secs.nextAuthority()).?;
+    try std.testing.expect((try secs.parseUpdateRData(up4)) == null);
+
+    // ADDITIONAL 区
+    try secs.skipAdditionals();
+    try secs.expectEnd();
+    try std.testing.expectEqual(@as(u16, 1232), secs.edns().?.udp_payload_size);
 }

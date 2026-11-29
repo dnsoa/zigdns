@@ -63,7 +63,9 @@ fn walk(input: []const u8) void {
     var i: u32 = 0;
     while (i < total) : (i += 1) {
         const rr = (parser.nextRR() catch return) orelse break;
-        const rd = parser.parseRData(rr) catch continue;
+        const rd = parser.parseRData(rr) catch blk: {
+            break :blk (parser.parseUpdateRData(rr) catch continue) orelse continue;
+        };
         switch (rd) {
             .CNAME, .NS, .PTR, .DNAME => |n| {
                 _ = n.str(&nbuf) catch {};

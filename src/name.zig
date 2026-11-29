@@ -117,7 +117,9 @@ pub const NameCursor = struct {
                 continue;
             }
 
-            if (len > MAX_LABEL) return error.LabelTooLong;
+            // RFC 1035 §4.1.4 / RFC 6891 §5: 长度字节高两位为 01 (0x40..0x7F) 或 10 (0x80..0xBF)
+            // 属于保留/扩展标签类型，并非普通标签超长（高两位为 00 时长度上限天然为 63）。
+            if (len & 0xC0 != 0) return error.MalformedName;
             const start = self.pos + 1;
             if (start + len > limit) {
                 return if (bounded_wire) error.InvalidRData else error.PacketTooShort;
@@ -856,7 +858,8 @@ test "skipName agrees with NameCursor" {
         "\x00", // 根
         "\x07example\x03com\x00", // 普通名
         "\x03www\xC0\x01", // 指针（目标在缓冲区内，但 <12）
-        "\x40aaaa\x00", // 标签 >63
+        "\x40aaaa\x00", // 保留/扩展标签类型 0x40
+        "\x80aaaa\x00", // 保留标签类型 0x80
         "\x03www", // 缺结束符
         "\xC0", // 悬挂指针
         "\xC0\x00", // 自指成环
@@ -1013,12 +1016,12 @@ test "skipName rejects pointer below the floor" {
 }
 
 test "skipName validates the expansion behind a pointer" {
-    // 指针目标处（更早偏移 12）是超长标签：只跳过不展开的实现会放行，skipName 必须报错。
+    // 指针目标处（更早偏移 12）是保留标签类型 0x40：只跳过不展开的实现会放行，skipName 必须报错。
     var msg: [96]u8 = @splat(0);
-    msg[12] = 64; // 非法标签长度
+    msg[12] = 0x40; // 保留/扩展标签类型
     msg[80] = 0xC0;
     msg[81] = 12;
-    try std.testing.expectError(error.LabelTooLong, skipName(&msg, 80, 12));
+    try std.testing.expectError(error.MalformedName, skipName(&msg, 80, 12));
 
     // 指针成环同样必须在跳过阶段被拒。
     var loop: [32]u8 = undefined;
@@ -1120,4 +1123,26 @@ test "NameCursor.next works with allow_pointers = false without wire_limit" {
     var trunc_cur = NameCursor.init("\x07exa", 0);
     trunc_cur.allow_pointers = false;
     try std.testing.expectError(error.PacketTooShort, trunc_cur.next());
+}
+
+test "NameCursor and skipName report MalformedName for reserved label types (0x40..0xBF)" {
+    for ([_]u8{ 0x40, 0x41, 0x7F, 0x80, 0xBF }) |tag| {
+        const wire = [_]u8{ tag, 0x00 };
+        try std.testing.expectError(error.MalformedName, skipName(&wire, 0, 0));
+
+        var cur = NameCursor.init(&wire, 0);
+        try std.testing.expectError(error.MalformedName, cur.next());
+
+        var it = NameIterator{ .buffer = &wire, .pos = 0 };
+        try std.testing.expectError(error.MalformedName, it.next());
+
+        var out: [64]u8 = undefined;
+        try std.testing.expectError(error.MalformedName, formatDnsName(&wire, 0, &out));
+    }
+
+    // 表示格式下合法单标签超过 63 字节仍返回 LabelTooLong
+    var wire: [MAX_NAME]u8 = undefined;
+    var offsets: [128]u8 = undefined;
+    const long_label: [68]u8 = @as([64]u8, @splat('a')) ++ ".com".*;
+    try std.testing.expectError(error.LabelTooLong, decodePresentationName(&long_label, &wire, &offsets));
 }

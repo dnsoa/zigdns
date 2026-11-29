@@ -219,7 +219,20 @@ if (try parser.consumeEdns(message.header.arcount)) |edns| {
 try parser.expectEnd();
 ```
 
-When walking all four sections with `message.sections()`, `SectionParser` caches the decoded `Edns` during Additional-section traversal (`secs.edns()`) and provides `skipQuestions()` / `skipAnswers()` / `skipAuthorities()` / `skipAdditionals()` so you never need a second pass over the packet.
+When walking all four sections with `message.sections()`, `SectionParser` caches the decoded `Edns` during Additional-section traversal (`secs.edns()`) and provides `skipQuestions()` / `skipAnswers()` / `skipAuthorities()` / `skipAdditionals()` so you never need a second pass over the packet. All `next*` / `skip*` methods roll back `parser.pos`, remaining section counts, and cached `edns()` on error, keeping the parser state consistent for error inspection or retries.
+
+#### Dynamic Updates (RFC 2136)
+
+Standard `parseRData` rejects pseudo-classes `CLASS.NONE(254)` and `CLASS.ANY(255)` with `error.InvalidClass` so malformed normal responses cannot masquerade as data records. When parsing an `Opcode.UPDATE` message, choose the parser function per section:
+
+| RFC 2136 Section | Wire Section (`SectionParser`) | Recommended RDATA Parser |
+|------------------|--------------------------------|--------------------------|
+| **ZONE** (`ZOCOUNT`) | Question (`nextQuestion`) | N/A (question record: `ZNAME`, `ZTYPE=SOA`, `ZCLASS`) |
+| **PREREQUISITE** (`PRCOUNT`) | Answer (`nextAnswer`) | `parseUpdateRData` / `RData.parseUpdate` (returns `null` for empty-RDATA `CLASS.ANY`/`CLASS.NONE` prerequisites, typed `RData` for value-dependent prerequisites) |
+| **UPDATE** (`UPCOUNT`) | Authority (`nextAuthority`) | `parseUpdateRData` / `RData.parseUpdate` (returns `null` for `CLASS.ANY` RRset/name deletions, typed `RData` for additions and `CLASS.NONE` single-RR deletions) |
+| **ADDITIONAL** (`ADCOUNT`) | Additional (`nextAdditional`) | `parseRData` for normal RRs; `secs.edns()` / `findEdns` for `OPT` |
+
+On the builder side, `addRecordRaw()` already accepts arbitrary `class` values (`CLASS.NONE`, `CLASS.ANY`, etc.) and `RDATA` slices for constructing UPDATE packets.
 
 `findEdns` returns an error when the message violates RFC 6891 or option validation:
 
@@ -288,7 +301,7 @@ try builder.setEdns(.{
 // Answer / Authority records can still be added normally; finish() appends OPT at the end.
 ```
 
-`addOptRecord` and `addOptRecordRaw` remain available for writing an `OPT` record into the Additional section immediately. Note that if you have **not** called `try builder.setSection(.additional)` beforehand, `addOptRecord` / `addOptRecordRaw` lock the builder against accidental subsequent `add*Record` calls (returning `error.InvalidRecordOrder` so Answer records are never silently emitted into Additional as `ANCOUNT=0` NODATA); call `try builder.setSection(.additional)` explicitly to unlock when intentionally appending trailing Additional records such as TSIG after `OPT`. When using `setEdns`, call `builder.flushEdns()` before computing a TSIG digest (or write `Type.TSIG` via `addRecordRaw` in `.additional`, which flushes the reserved `OPT` before `TSIG` automatically per RFC 8945 §5.1). You can also echo a parsed query `Question` directly with `try builder.addQuestionFrom(query_msg.buffer, q)`, forward non-ECS/COOKIE EDNS options zero-copy with `edns.preservingOptions()` (or materialize them into a separate buffer via `try edns.withPreservedOptions(&opt_buf)`), and reuse a builder across packets with `try builder.reset(&buffer)`.
+`addOptRecord` and `addOptRecordRaw` remain available for writing an `OPT` record into the Additional section immediately. Note that if you have **not** called `try builder.setSection(.additional)` beforehand, `addOptRecord` / `addOptRecordRaw` lock the builder against accidental subsequent `add*Record` calls (returning `error.InvalidRecordOrder` so Answer records are never silently emitted into Additional as `ANCOUNT=0` NODATA); call `try builder.setSection(.additional)` explicitly to unlock when intentionally appending trailing Additional records such as TSIG after `OPT`. When using `setEdns`, call `builder.flushEdns()` before computing a TSIG digest (or write `Type.TSIG` via `addRecordRaw` in `.additional`, which flushes the reserved `OPT` before `TSIG` automatically per RFC 8945 §5.1). You can also echo a parsed query `Question` directly with `try builder.addQuestionFrom(query_msg.buffer, q)`, forward non-ECS/COOKIE EDNS options zero-copy with `edns.preservingOptions()` (or detach preserved TLVs together with `ecs.address` and `cookie.server` into a separate buffer via `try edns.withPreservedOptions(&opt_buf)` so the original request buffer can be freed or reused before re-encoding), and reuse a builder across packets with `try builder.reset(&buffer)`.
 
 For DNS-over-TCP, use the 2-byte length-prefix framing helpers:
 
@@ -377,7 +390,7 @@ pub const Error = error{
     MalformedName,
     MalformedECS,
     MalformedCookie,
-    LabelTooLong,
+    LabelTooLong,       // Presentation-format label exceeds 63 bytes (wire reserved label types 0x40..0xBF return MalformedName)
     NameTooLong,
     InvalidRData,
     InvalidType,
@@ -406,6 +419,9 @@ pub const Error = error{
 - **`MessageParser` 64 KiB cap & `< 12B` `expectEnd`**: `MessageParser` now rejects buffers `> 65535` bytes with `error.MessageTooLong` (matching `Message.parse`), and calling `expectEnd()` on a buffer `< 12` bytes returns `error.PacketTooShort` rather than `error.TrailingBytes`.
 - **Non-data RR type/class classification (RFC 6895 / RFC 3597 §3)**: `parseRData` / `RData.parse` now return `error.InvalidType` (rather than `error.UnknownType`) for reserved types (`0`, `65535`) and QTYPE / Meta-TYPE numbers (`128..255`, such as `ANY`, `AXFR`, `IXFR`, `TSIG`, `TKEY`), reserving `error.UnknownType` strictly for unmodeled data RR types; `MessageParser.parseRData` also returns `error.InvalidClass` for reserved classes `0` and `65535` alongside `NONE(254)` and `ANY(255)`. `CDS`, `CDNSKEY`, `DNAME`, `HINFO`, `SSHFP`, and `TLSA` are now parsed into typed `RData` variants rather than returning `error.UnknownType`.
 - **Strict sender-side `COOKIE` validation & escaped-name compression in `Builder`**: `Builder` OPT encoding (`setEdns`, `updateEdns`, `addOptRecord`, `addOptRecordRaw`, `addRecordRaw(..., 41, ...)`) rejects duplicate `COOKIE` options and malformed trailing `COOKIE` options with `error.MalformedCookie` (RFC 7873 §4 / §5.1). Names containing `\` escapes are now compressed by `Builder` using wire-format suffix matching.
+- **SVCB/HTTPS AliasMode rules (RFC 9460 §2.4.2)**: For `priority == 0`, `RData.parse` now rejects a root TargetName (`.`) with `error.InvalidRData` and ignores any trailing `SvcParams` (even malformed TLVs), returning an empty `SvcbData.params`; `Builder.addSVCBRecord` / `addHTTPSRecord` reject root TargetName (`.` / `""`) and any non-empty `params` with `error.InvalidRData`. ServiceMode (`priority != 0`) rules are unchanged.
+- **DNSKEY/CDNSKEY protocol field enforcement (RFC 4034 §2.1.2)**: `RData.parse` and `Builder.addDNSKEYRecord` / `addCDNSKEYRecord` now reject `protocol != 3` with `error.InvalidRData` (opaque passthrough via `addRecordRaw` is unchanged).
+- **Error code alignment**: Wire-format reserved/extended label types (`0x40..0x7F`, `0x80..0xBF`) now return `error.MalformedName` rather than `error.LabelTooLong` (reserving `LabelTooLong` for presentation-format labels > 63 bytes); overlong (>255-byte) TXT/HINFO character-strings and CAA tags, as well as unsorted or duplicate NSEC/NSEC3 type bitmap lists, now return `error.InvalidRData` rather than `error.LabelTooLong` / `error.InvalidRecordOrder`.
 
 ## Examples
 
@@ -440,12 +456,12 @@ zig test src/rdata.zig
 
 - `Header` - DNS message header (`packed struct(u96)`, host-endian `u16` fields; serialize via `Header.decode` / `Header.encode`)
 - `Message` - Zero-copy UDP / TCP (`parseTcp`, `parseTcpFrame`) message wrapper with `sections()` and `findEdns()`
-- `SectionParser` - Header-bound strict four-section parser with `skip*()` helpers, cached `edns()`, and `expectEnd()`
+- `SectionParser` - Header-bound strict four-section parser with atomic error rollback, `skip*()` helpers, cached `edns()`, `parseRData`, `parseUpdateRData`, and `expectEnd()`
 - `Message.Builder` - Zero-allocation UDP / TCP packet builder (`init`, `initTcp`, `reset`, `setEdns`, `flushEdns`, `addQuestionFrom`)
-- `MessageParser` - Low-level incremental packet cursor (`questions`, `resourceRecords`, `consumeEdns`, `findEdns`, `nameEqualsAt`, `formatNameAt`, `parseRData`)
+- `MessageParser` - Low-level incremental packet cursor (`questions`, `resourceRecords`, `consumeEdns`, `findEdns`, `nameEqualsAt`, `formatNameAt`, `parseRData`, `parseUpdateRData`)
 - `Edns` - Unified EDNS(0) parameters for parsing (`fromOpt`, `optionsIterator`) and building (`setEdns`, `addOptRecord`, `preservingOptions`, `withPreservedOptions`)
 - `Name`, `NameCursor`, `NameIterator` - Zero-copy wire name reference, unified pointer-following cursor, and label iterator
-- `RData` (`ResourceData`) - Tagged union of typed RDATA payloads (`TxtData`, `HinfoData`, `CaaData`, `SvcbData`, `SshfpData`, `TlsaData`, `DnskeyData`, `DsData`, `RrsigData`, `NsecData`, `Nsec3Data`, `Nsec3ParamData`, `TypeBitmap`)
+- `RData` (`ResourceData`) - Tagged union of typed RDATA payloads (`parse`, `parseUpdate`, `TxtData`, `HinfoData`, `CaaData`, `SvcbData`, `SshfpData`, `TlsaData`, `DnskeyData`, `DsData`, `RrsigData`, `NsecData`, `Nsec3Data`, `Nsec3ParamData`, `TypeBitmap`)
 - `OptOptions`, `OptOption`, `OptOptionIterator`, `ECSData`, `CookieData` - EDNS option types and iterators
 
 ### Enums & Helpers
@@ -505,8 +521,9 @@ Native segmented-buffer parsing is a possible future direction.
 ## Limitations
 
 - DNSSEC **validation** is not implemented: the library parses and builds DNSSEC records (DNSKEY, DS, RRSIG, NSEC(3)) and computes key tags, but does not verify signatures or chains of trust
+- Dynamic Update (RFC 2136) **execution semantics** (prerequisite evaluation, zone mutation, TTL=0 enforcement) are left to the caller; the library scans all sections and provides typed `parseUpdateRData` / `RData.parseUpdate` for PREREQUISITE/UPDATE records (`CLASS.NONE` / `CLASS.ANY`) plus `addRecordRaw` on encode
 - EDNS0 signing not implemented (RFC 4035)
-- TSIG not supported
+- TSIG signing/verification not supported (raw TSIG records can be placed at the end of `.additional` via `addRecordRaw` with automatic `setEdns` flushing)
 
 ## Contributing
 
