@@ -24,6 +24,10 @@ This library prioritizes **performance** and **safety** for server-side DNS impl
 Add zigdns to your project:
 
 ```bash
+# Pin a release tag (recommended)
+zig fetch --save="dns" https://github.com/dnsoa/zigdns/archive/refs/tags/v0.1.0.tar.gz
+
+# Or track the latest development branch
 zig fetch --save="dns" https://github.com/dnsoa/zigdns/archive/refs/heads/main.tar.gz
 ```
 
@@ -94,8 +98,8 @@ pub fn createResponse(buffer: []u8) ![]const u8 {
     // Add answers
     try builder.addARecord("example.com", 3600, [_]u8{ 93, 184, 216, 34 });
     try builder.addAAAARecord("example.com", 3600, [_]u8{
-        0x20, 0x01, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
     });
 
     // Response header
@@ -320,8 +324,12 @@ const message = try dns.Message.parseTcp(frame);
 ```zig
 const dns = @import("dns");
 
-// Parse domain name using iterator
-var iter = dns.NameIterator{ .buffer = packet, .pos = 12 };
+// Parse domain name using iterator (set pointer_floor for full DNS messages)
+var iter = dns.NameIterator{
+    .buffer = packet,
+    .pos = 12,
+    .pointer_floor = dns.MESSAGE_POINTER_FLOOR,
+};
 
 while (try iter.next()) |label| {
     std.debug.print("Label: {s}\n", .{label});
@@ -397,7 +405,6 @@ pub const Error = error{
     InvalidClass,
     BufferTooSmall,
     UnknownType,
-    UnknownClass,
     InvalidOffset,
     MessageTooLong,
     MultipleOptRecords, // RFC 6891 §6.1.1: more than one OPT record → FORMERR
@@ -413,13 +420,13 @@ pub const Error = error{
 - **Forward compression pointers rejected (RFC 1035 §4.1.4)**: Name compression pointers must target a strictly earlier offset (`target < origin`); forward jumps return `error.MalformedName`.
 - **`Builder` initial section is `.question`**: Calling `setSection(.answer)` (or `.authority` / `.additional`) before `addQuestion()` now returns `error.InvalidRecordOrder` (writing a non-OPT RR directly on a fresh builder still auto-advances `.question` → `.answer`).
 - **Implicit section lock after `addOptRecord` / `addOptRecordRaw`**: When called without a prior `setSection(.additional)`, appending further records afterward (e.g., TSIG via `addRecordRaw`) requires calling `try builder.setSection(.additional)` first to confirm Additional-section intent (or prefer `setEdns()`, which reserves `OPT` at the end without changing the active section).
-- **`RData` decoupled from `Type`**: `RData` is now `union(enum)` rather than `union(Type)` so `Type` can define pure QTYPEs and Meta-TYPEs (`ANY`, `AXFR`, `IXFR`, `TSIG`, `TKEY`); match `RData` tags directly rather than coercing `RData` to `Type`.
+- **`RData` decoupled from `Type`**: `RData` is now `union(enum)` rather than `union(Type)` so `Type` can define pure QTYPEs and Meta-TYPEs (`ANY`, `AXFR`, `IXFR`, `TSIG`, `TKEY`); match `RData` tags directly rather than coercing `RData` to `Type`. The unreachable `RData.OPT` branch and unused `Error.UnknownClass` have been removed (parsing `OPT` returns `error.UseEdns`).
 - **`OPT` internal TLV overrun error**: When an EDNS option's `OPTION-LENGTH` exceeds `OPT.RDLENGTH`, `parseOptOptions` / `parseECS` / `parseCookie` / `Edns.fromOpt` / `findEdns` now return `error.InvalidRData` instead of `error.PacketTooShort` (reserving `PacketTooShort` for truncated packet or TCP-frame buffers).
 - **Fused name iterators & full-message offset bounds**: `NameCursor.next()` and `NameIterator.next()` are now fused after returning `null` (subsequent calls return `null` instead of reading past the root octet or returning `error.PacketTooShort`). Full-message name entry points (`formatDnsNameInMessage`, `NameCursor.initInMessage`, `Name.str`, `Name.canonicalCompare`, `MessageParser.formatNameAt` / `nameEqualsAt`, `skipName(..., MESSAGE_POINTER_FLOOR)`) enforce `12 <= msg.len <= 65535` (`PacketTooShort` / `MessageTooLong`) and `12 <= offset < msg.len` (`InvalidOffset`), rejecting offsets inside the 12-byte DNS header.
 - **`MessageParser` 64 KiB cap & `< 12B` `expectEnd`**: `MessageParser` now rejects buffers `> 65535` bytes with `error.MessageTooLong` (matching `Message.parse`), and calling `expectEnd()` on a buffer `< 12` bytes returns `error.PacketTooShort` rather than `error.TrailingBytes`.
 - **Non-data RR type/class classification (RFC 6895 / RFC 3597 §3)**: `parseRData` / `RData.parse` now return `error.InvalidType` (rather than `error.UnknownType`) for reserved types (`0`, `65535`) and QTYPE / Meta-TYPE numbers (`128..255`, such as `ANY`, `AXFR`, `IXFR`, `TSIG`, `TKEY`), reserving `error.UnknownType` strictly for unmodeled data RR types; `MessageParser.parseRData` also returns `error.InvalidClass` for reserved classes `0` and `65535` alongside `NONE(254)` and `ANY(255)`. `CDS`, `CDNSKEY`, `DNAME`, `HINFO`, `SSHFP`, and `TLSA` are now parsed into typed `RData` variants rather than returning `error.UnknownType`.
 - **Strict sender-side `COOKIE` validation & escaped-name compression in `Builder`**: `Builder` OPT encoding (`setEdns`, `updateEdns`, `addOptRecord`, `addOptRecordRaw`, `addRecordRaw(..., 41, ...)`) rejects duplicate `COOKIE` options and malformed trailing `COOKIE` options with `error.MalformedCookie` (RFC 7873 §4 / §5.1). Names containing `\` escapes are now compressed by `Builder` using wire-format suffix matching.
-- **SVCB/HTTPS AliasMode rules (RFC 9460 §2.4.2)**: For `priority == 0`, `RData.parse` now rejects a root TargetName (`.`) with `error.InvalidRData` and ignores any trailing `SvcParams` (even malformed TLVs), returning an empty `SvcbData.params`; `Builder.addSVCBRecord` / `addHTTPSRecord` reject root TargetName (`.` / `""`) and any non-empty `params` with `error.InvalidRData`. ServiceMode (`priority != 0`) rules are unchanged.
+- **SVCB/HTTPS AliasMode rules (RFC 9460 §2.4.2 / §2.5.1)**: For `priority == 0`, root TargetName `.` is accepted on both parse and encode (indicating that the service is not available per §2.5.1); `RData.parse` ignores any trailing `SvcParams` (even malformed TLVs) and returns an empty `SvcbData.params`, while `Builder.addSVCBRecord` / `addHTTPSRecord` reject any non-empty `params` with `error.InvalidRData`. ServiceMode (`priority != 0`) rules are unchanged.
 - **DNSKEY/CDNSKEY protocol field enforcement (RFC 4034 §2.1.2)**: `RData.parse` and `Builder.addDNSKEYRecord` / `addCDNSKEYRecord` now reject `protocol != 3` with `error.InvalidRData` (opaque passthrough via `addRecordRaw` is unchanged).
 - **Error code alignment**: Wire-format reserved/extended label types (`0x40..0x7F`, `0x80..0xBF`) now return `error.MalformedName` rather than `error.LabelTooLong` (reserving `LabelTooLong` for presentation-format labels > 63 bytes); overlong (>255-byte) TXT/HINFO character-strings and CAA tags, as well as unsorted or duplicate NSEC/NSEC3 type bitmap lists, now return `error.InvalidRData` rather than `error.LabelTooLong` / `error.InvalidRecordOrder`.
 
@@ -467,7 +474,7 @@ zig test src/rdata.zig
 ### Enums & Helpers
 
 - `Type`, `Class`, `Opcode`, `Rcode`, `ExtendedRcode`, `OptionCode`, `SvcParamKey`, `Section`, `Error`
-- `formatDnsName`, `formatDnsNameInMessage`, `decodePresentationName`, `skipName`, `validateMessageOffset`
+- `formatDnsName`, `formatDnsNameInMessage`, `DecodedPresentationName`, `decodePresentationName`, `skipName`, `validateMessageOffset`
 - `canonicalCompare`, `canonicalCompareWire`, `keyTag`, `serialCompare`, `validateSvcParams`, `validateTypeBitmap`, `parseOptOptions`, `validateOptOptionsForEncode`, `parseECS`, `parseCookie`
 
 ## Performance
@@ -522,7 +529,7 @@ Native segmented-buffer parsing is a possible future direction.
 
 - DNSSEC **validation** is not implemented: the library parses and builds DNSSEC records (DNSKEY, DS, RRSIG, NSEC(3)) and computes key tags, but does not verify signatures or chains of trust
 - Dynamic Update (RFC 2136) **execution semantics** (prerequisite evaluation, zone mutation, TTL=0 enforcement) are left to the caller; the library scans all sections and provides typed `parseUpdateRData` / `RData.parseUpdate` for PREREQUISITE/UPDATE records (`CLASS.NONE` / `CLASS.ANY`) plus `addRecordRaw` on encode
-- EDNS0 signing not implemented (RFC 4035)
+- SIG(0) transaction signing/verification not implemented (RFC 2931)
 - TSIG signing/verification not supported (raw TSIG records can be placed at the end of `.additional` via `addRecordRaw` with automatic `setEdns` flushing)
 
 ## Contributing

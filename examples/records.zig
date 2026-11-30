@@ -101,7 +101,8 @@ pub fn main() !void {
 
     var i: u32 = 1;
     while (try parser.nextRR()) |rr| {
-        std.debug.print("{d}: Type={s} ", .{ i, @tagName(rr.rtype) });
+        const type_name = std.enums.tagName(Type, rr.rtype) orelse "UNKNOWN";
+        std.debug.print("{d}: Type={s} ", .{ i, type_name });
 
         // 使用 parseRData 解析 RDATA；内嵌域名以自包含的 Name 返回
         const rdata = parser.parseRData(rr) catch |err| {

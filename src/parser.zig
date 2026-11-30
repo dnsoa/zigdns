@@ -109,6 +109,8 @@ pub const EdnsParams = struct {
     /// 以及 `ecs.address` 与 `cookie.server` 一并拷入 `out_buf`，彻底脱离原请求报文缓冲区。
     /// 返回已更新全部切片引用并清空 `options_raw` 的新 `Edns` 副本，供代理/转发器在释放或复用原请求缓冲后重编码
     /// （只需保证 `out_buf` 存活至 `Builder.setEdns` / `addOptRecord` 返回）。
+    /// 注意：`out_buf` 不得与源切片（`options_raw` / `extra_options` / `ecs.address` / `cookie.server`）部分重叠；
+    /// 允许完全独立的缓冲，或对本函数自身返回的已脱离副本传入同一 `out_buf` 做幂等复调。
     pub fn withPreservedOptions(self: EdnsParams, out_buf: []u8) Error!EdnsParams {
         var res = self;
         res.preserve_raw_options = false;
@@ -281,7 +283,7 @@ pub const MessageParser = struct {
 
         if (self.pos + 4 > self.buffer.len) return error.PacketTooShort;
 
-        const qtype = @as(Type, @fromBackingInt(@intCast(mem.readInt(u16, self.buffer[self.pos..][0..2], .big))));
+        const qtype: Type = @fromBackingInt(mem.readInt(u16, self.buffer[self.pos..][0..2], .big));
         const qclass = mem.readInt(u16, self.buffer[self.pos + 2 ..][0..2], .big);
         self.pos += 4;
 
@@ -305,7 +307,7 @@ pub const MessageParser = struct {
 
         if (self.pos + 10 > self.buffer.len) return error.PacketTooShort;
 
-        const rtype = @as(Type, @fromBackingInt(@intCast(mem.readInt(u16, self.buffer[self.pos..][0..2], .big))));
+        const rtype: Type = @fromBackingInt(mem.readInt(u16, self.buffer[self.pos..][0..2], .big));
         const class = mem.readInt(u16, self.buffer[self.pos + 2 ..][0..2], .big);
         const ttl = mem.readInt(u32, self.buffer[self.pos + 4 ..][0..4], .big);
         const rdlen = mem.readInt(u16, self.buffer[self.pos + 8 ..][0..2], .big);
@@ -345,6 +347,7 @@ pub const MessageParser = struct {
     }
 
     pub fn skipQuestions(self: *MessageParser, count: usize) !void {
+        try self.checkBufferBounds();
         const saved_pos = self.pos;
         errdefer self.pos = saved_pos;
         var remaining = count;
@@ -354,6 +357,7 @@ pub const MessageParser = struct {
     }
 
     pub fn skipResourceRecords(self: *MessageParser, count: usize) !void {
+        try self.checkBufferBounds();
         const saved_pos = self.pos;
         errdefer self.pos = saved_pos;
         var remaining = count;
@@ -364,6 +368,7 @@ pub const MessageParser = struct {
 
     /// 跳过 Answer / Authority 等非附加区资源记录，同时按 RFC 6891 §6.1.1 拒绝混入其中的 OPT 记录。
     pub fn skipNonAdditionalRecords(self: *MessageParser, count: usize) Error!void {
+        try self.checkBufferBounds();
         const saved_pos = self.pos;
         errdefer self.pos = saved_pos;
         var remaining = count;
@@ -387,6 +392,7 @@ pub const MessageParser = struct {
     /// FORMERR 判定。只在你已用别的手段确认过报文合法时使用；
     /// 面向不可信输入的严格入口是 `findEdns`（或整包严格入口 `Message.findEdns`）。
     pub fn findOptRecord(self: *const MessageParser, count: usize) !?ResourceRecord {
+        try self.checkBufferBounds();
         var scan = self.*;
         var remaining = count;
         while (remaining > 0) : (remaining -= 1) {
@@ -400,6 +406,7 @@ pub const MessageParser = struct {
     /// 与 `findOptRecord` 同样跳过 RFC 6891 §6.1.1 检查（多 OPT / 非根 owner）。
     /// 严格校验且同时要 OPT+ECS+Cookie 时用 `findEdns`（单趟扫描）。
     pub fn findECS(self: *const MessageParser, count: usize) !?ECSData {
+        try self.checkBufferBounds();
         var scan = self.*;
         var remaining = count;
         while (remaining > 0) : (remaining -= 1) {
@@ -413,6 +420,7 @@ pub const MessageParser = struct {
     /// 与 `findOptRecord` 同样跳过 RFC 6891 §6.1.1 检查（多 OPT / 非根 owner）。
     /// 严格校验用 `findEdns`。
     pub fn findCookie(self: *const MessageParser, count: usize) !?CookieData {
+        try self.checkBufferBounds();
         var scan = self.*;
         var remaining = count;
         while (remaining > 0) : (remaining -= 1) {
@@ -1279,6 +1287,12 @@ test "MessageParser rejects buffers shorter than 12-byte header or larger than 6
     var short = MessageParser.init("12345");
     try std.testing.expectError(error.PacketTooShort, short.nextQuestion());
     try std.testing.expectError(error.PacketTooShort, short.nextRR());
+    try std.testing.expectError(error.PacketTooShort, short.skipQuestions(0));
+    try std.testing.expectError(error.PacketTooShort, short.skipResourceRecords(0));
+    try std.testing.expectError(error.PacketTooShort, short.skipNonAdditionalRecords(0));
+    try std.testing.expectError(error.PacketTooShort, short.findOptRecord(0));
+    try std.testing.expectError(error.PacketTooShort, short.findECS(0));
+    try std.testing.expectError(error.PacketTooShort, short.findCookie(0));
     try std.testing.expectError(error.PacketTooShort, short.expectEnd());
     var out: [64]u8 = undefined;
     try std.testing.expectError(error.PacketTooShort, short.formatNameAt(0, &out));

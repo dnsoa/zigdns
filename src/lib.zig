@@ -7,6 +7,7 @@ pub const Name = @import("name.zig").Name;
 pub const skipName = @import("name.zig").skipName;
 pub const formatDnsName = @import("name.zig").formatDnsName;
 pub const formatDnsNameInMessage = @import("name.zig").formatDnsNameInMessage;
+pub const DecodedPresentationName = @import("name.zig").DecodedPresentationName;
 pub const decodePresentationName = @import("name.zig").decodePresentationName;
 pub const validateMessageOffset = @import("name.zig").validateMessageOffset;
 pub const canonicalCompareWire = @import("name.zig").canonicalCompareWire;
