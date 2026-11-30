@@ -62,13 +62,12 @@ pub const OptOptionIterator = struct {
         if (self.raw.len - self.pos < 4) return error.InvalidRData;
         const code_raw = mem.readInt(u16, self.raw[self.pos..][0..2], .big);
         const len = mem.readInt(u16, self.raw[self.pos + 2 ..][0..2], .big);
-        self.pos += 4;
-        if (len > self.raw.len - self.pos) return error.InvalidRData;
-        const payload = self.raw[self.pos .. self.pos + len];
-        self.pos += len;
+        if (len > self.raw.len - self.pos - 4) return error.InvalidRData;
+        const payload_start = self.pos + 4;
+        self.pos = payload_start + len;
         return OptOption{
             .code = @fromBackingInt(code_raw),
-            .data = payload,
+            .data = self.raw[payload_start..self.pos],
         };
     }
 };
@@ -194,7 +193,7 @@ pub const CaaData = struct {
 /// AliasMode（`priority == 0`）解析时按 RFC 9460 §2.4.2 忽略所有 SvcParams，`params` 恒为空切片，调用方不要再读原始 TLV。
 pub const SvcbData = struct {
     priority: u16, // SvcPriority；0 表示 AliasMode
-    target: Name, // TargetName（RFC 9460 §2.2 规定不得压缩；AliasMode 不得为根 "."）
+    target: Name, // TargetName（RFC 9460 §2.2 不得压缩；AliasMode 下 "." 表示服务不可用，RFC 9460 §2.5.1）
     params: []const u8, // ServiceMode 原始 SvcParams（key 升序的 {key(2),len(2),value(len)} TLV）；AliasMode 恒为空
 
     pub const Param = struct { key: u16, value: []const u8 };
@@ -461,7 +460,6 @@ pub const RData = union(enum) {
     AAAA: [16]u8,
     SRV: struct { priority: u16, weight: u16, port: u16, target: Name },
     DNAME: Name, // 子树别名（RFC 6672 §2.1，不得压缩）
-    OPT: []const u8, // 保留兼容分支；对 OPT 调用 RData.parse 返回 error.UseEdns
     SVCB: SvcbData, // 服务绑定（RFC 9460）
     HTTPS: SvcbData, // HTTPS 服务绑定（RFC 9460，与 SVCB 同格式）
     CAA: CaaData, // 证书颁发机构授权（RFC 8659）
@@ -642,8 +640,8 @@ pub const RData = union(enum) {
                 var pos: usize = 2;
                 try advanceNameNoPointer(data, &pos); // TargetName 不得压缩（RFC 9460 §2.2）
                 const params: []const u8 = if (priority == 0) blk: {
-                    // RFC 9460 §2.4.2: AliasMode 的 TargetName 不得为根（"."），且接收方必须忽略 SvcParams。
-                    if (pos == 3) return error.InvalidRData;
+                    // RFC 9460 §2.4.2 / §2.5.1: AliasMode 允许根目标 "."（表示服务不可用/不存在），
+                    // 且接收方必须忽略任何出现的 SvcParams。
                     break :blk "";
                 } else blk: {
                     // ServiceMode：校验 SvcParams（TLV 平铺、key 严格递增去重及知名键值规范，RFC 9460 §2.2 / §7）。
@@ -1440,6 +1438,13 @@ test "OptOptionIterator iterates recognized and generic EDNS options (EDE/NSID)"
     const o3 = (try it.next()).?;
     try std.testing.expectEqual(OptionCode.COOKIE, o3.code);
     try std.testing.expect((try it.next()) == null);
+
+    // 截断 TLV 载荷时 OptOptionIterator.next 必须保持 pos 不变，再次调用仍稳定返回 InvalidRData
+    var trunc_it = OptOptionIterator{ .raw = "\x00\x03\x00\x04ns" };
+    try std.testing.expectError(error.InvalidRData, trunc_it.next());
+    try std.testing.expectEqual(@as(usize, 0), trunc_it.pos);
+    try std.testing.expectError(error.InvalidRData, trunc_it.next());
+    try std.testing.expectEqual(@as(usize, 0), trunc_it.pos);
 }
 
 test "DS, RRSIG and NSEC3 reject empty cryptographic payloads and invalid RRSIG labels" {
@@ -1510,14 +1515,24 @@ test "RData.parse supports CDS, CDNSKEY, DNAME, HINFO, SSHFP, and TLSA" {
     try std.testing.expectError(error.InvalidRData, RData.parse(.TLSA, "\x03\x01\x01", 0, 3));
 }
 
-test "RData.parse enforces SVCB/HTTPS AliasMode rules (RFC 9460 §2.4.2)" {
+test "RData.parse enforces SVCB/HTTPS AliasMode rules (RFC 9460 §2.4.2 / §2.5.1)" {
     const hdr: [12]u8 = @splat(0);
-    // 1. AliasMode TargetName 为根 "." -> 必须拒绝
+    var nbuf: [256]u8 = undefined;
+    // 1. AliasMode TargetName 为根 "." -> 合法（RFC 9460 §2.5.1 表示服务不可用/不存在），且忽略任何 SvcParams
     for ([_]Type{ .SVCB, .HTTPS }) |t| {
-        const root_alias = "\x00\x00\x00"; // priority=0, target="."
-        try std.testing.expectError(error.InvalidRData, RData.parse(t, root_alias, 0, root_alias.len));
-        const root_alias_with_params = "\x00\x00\x00\x00\x03\x00\x02\x01\xbb";
-        try std.testing.expectError(error.InvalidRData, RData.parse(t, root_alias_with_params, 0, root_alias_with_params.len));
+        const root_alias = hdr ++ "\x00\x00\x00"; // priority=0, target="."
+        const rd_root = try RData.parse(t, root_alias, 12, root_alias.len - 12);
+        const svcb_root = if (t == .SVCB) rd_root.SVCB else rd_root.HTTPS;
+        try std.testing.expectEqual(@as(u16, 0), svcb_root.priority);
+        try std.testing.expectEqualStrings(".", try svcb_root.target.str(&nbuf));
+        try std.testing.expectEqual(@as(usize, 0), svcb_root.params.len);
+
+        const root_alias_with_params = hdr ++ "\x00\x00\x00\x00\x03\x00\x02\x01\xbb";
+        const rd_root_p = try RData.parse(t, root_alias_with_params, 12, root_alias_with_params.len - 12);
+        const svcb_root_p = if (t == .SVCB) rd_root_p.SVCB else rd_root_p.HTTPS;
+        try std.testing.expectEqual(@as(u16, 0), svcb_root_p.priority);
+        try std.testing.expectEqualStrings(".", try svcb_root_p.target.str(&nbuf));
+        try std.testing.expectEqual(@as(usize, 0), svcb_root_p.params.len);
     }
 
     // 2. AliasMode 携带乱序/截断/合法 SvcParams -> 接收方必须忽略参数，记录本身成功且 params 为空
@@ -1525,7 +1540,6 @@ test "RData.parse enforces SVCB/HTTPS AliasMode rules (RFC 9460 §2.4.2)" {
     const rd1 = try RData.parse(.HTTPS, alias_bad_order, 12, alias_bad_order.len - 12);
     try std.testing.expectEqual(@as(u16, 0), rd1.HTTPS.priority);
     try std.testing.expectEqual(@as(usize, 0), rd1.HTTPS.params.len);
-    var nbuf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("alias.example", try rd1.HTTPS.target.str(&nbuf));
 
     const alias_trunc_tlv = hdr ++ "\x00\x00\x05alias\x07example\x00" ++ "\xff";

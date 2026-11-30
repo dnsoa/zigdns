@@ -536,6 +536,9 @@ pub const Message = struct {
         /// 将 txt 作为单个逻辑值，自动切分为 ≤255 字节的 character-string；
         /// 空文本写为单个零长 character-string。
         pub fn addTXTRecord(self: *Builder, name: []const u8, ttl: u32, txt: []const u8) !void {
+            if (txt.len > 0xFFFF) return Error.MessageTooLong;
+            const rdlen: usize = if (txt.len == 0) 1 else txt.len + (txt.len + 254) / 255;
+            if (rdlen > 0xFFFF) return Error.MessageTooLong;
             const snap = self.snapshot();
             errdefer self.restore(snap);
             try self.beginDataRecord();
@@ -543,8 +546,7 @@ pub const Message = struct {
             try self.writeU16(@backingInt(Type.TXT));
             try self.writeU16(1); // Class IN
             try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0); // 占位 RDLength
+            try self.writeU16(@intCast(rdlen));
             if (txt.len == 0) {
                 try self.writeCharString("");
             } else {
@@ -555,14 +557,21 @@ pub const Message = struct {
                     remaining = remaining[chunk..];
                 }
             }
-            if (self.pos - rdlen_pos - 2 > 0xFFFF) return Error.MessageTooLong;
-            const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
             self.countRecord();
         }
 
         /// 写入 TXT 记录，strings 为显式的多个 character-string，每段须 ≤255 字节。
         pub fn addTXTRecordStrings(self: *Builder, name: []const u8, ttl: u32, strings: []const []const u8) !void {
+            var rdlen: usize = 0;
+            if (strings.len == 0) {
+                rdlen = 1;
+            } else {
+                for (strings) |s| {
+                    if (s.len > 255) return Error.InvalidRData;
+                    rdlen += 1 + s.len;
+                    if (rdlen > 0xFFFF) return Error.MessageTooLong;
+                }
+            }
             const snap = self.snapshot();
             errdefer self.restore(snap);
             try self.beginDataRecord();
@@ -570,16 +579,12 @@ pub const Message = struct {
             try self.writeU16(@backingInt(Type.TXT));
             try self.writeU16(1); // Class IN
             try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0); // 占位 RDLength
+            try self.writeU16(@intCast(rdlen));
             if (strings.len == 0) {
                 try self.writeCharString(""); // 至少一段
             } else {
                 for (strings) |s| try self.writeCharString(s);
             }
-            if (self.pos - rdlen_pos - 2 > 0xFFFF) return Error.MessageTooLong;
-            const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
             self.countRecord();
         }
 
@@ -809,25 +814,24 @@ pub const Message = struct {
             self.countRecord();
         }
 
-        /// 写入 SVCB 记录（RFC 9460）。target 不压缩；AliasMode（priority == 0）拒绝根目标 "." 与非空 params，ServiceMode 校验 SvcParams。
+        /// 写入 SVCB 记录（RFC 9460）。target 不压缩；AliasMode（priority == 0）允许根目标 "."（RFC 9460 §2.5.1）且拒绝非空 params，ServiceMode 校验 SvcParams。
         pub fn addSVCBRecord(self: *Builder, name: []const u8, ttl: u32, priority: u16, target: []const u8, params: []const u8) !void {
             return self.addSvcbLike(Type.SVCB, name, ttl, priority, target, params);
         }
 
-        /// 写入 HTTPS 记录（RFC 9460，与 SVCB 同格式）。target 不压缩；AliasMode（priority == 0）拒绝根目标 "." 与非空 params，ServiceMode 校验 SvcParams。
+        /// 写入 HTTPS 记录（RFC 9460，与 SVCB 同格式）。target 不压缩；AliasMode（priority == 0）允许根目标 "."（RFC 9460 §2.5.1）且拒绝非空 params，ServiceMode 校验 SvcParams。
         pub fn addHTTPSRecord(self: *Builder, name: []const u8, ttl: u32, priority: u16, target: []const u8, params: []const u8) !void {
             return self.addSvcbLike(Type.HTTPS, name, ttl, priority, target, params);
         }
 
         fn addSvcbLike(self: *Builder, rtype: Type, name: []const u8, ttl: u32, priority: u16, target: []const u8, params: []const u8) !void {
             if (priority == 0) {
-                // RFC 9460 §2.4.2: AliasMode 不得使用根目标 "."，且不得携带非空 SvcParams。
-                if (params.len != 0 or target.len == 0 or mem.eql(u8, target, ".")) {
-                    return Error.InvalidRData;
-                }
+                // RFC 9460 §2.4.2 / §2.5.1: AliasMode 允许根目标 "."（表示服务不可用/不存在），但不得携带非空 SvcParams。
+                if (params.len != 0) return Error.InvalidRData;
             } else {
                 try validateSvcParams(params); // RFC 9460 §2.2 / §7: key 严格递增去重、TLV 平铺且知名值格式合法
             }
+            if (params.len > 0xFFFF) return Error.MessageTooLong;
             const snap = self.snapshot();
             errdefer self.restore(snap);
             try self.beginDataRecord();
@@ -839,12 +843,12 @@ pub const Message = struct {
             try self.writeU16(0); // 占位 RDLength
             try self.writeU16(priority);
             try self.writeNameRaw(target); // RFC 9460 §2.2: TargetName 不得压缩
+            const rdlen = (self.pos - rdlen_pos - 2) + params.len;
+            if (rdlen > 0xFFFF) return Error.MessageTooLong;
             try self.ensureCapacity(params.len);
             @memcpy(self.buf[self.pos..][0..params.len], params);
             self.pos += params.len;
-            if (self.pos - rdlen_pos - 2 > 0xFFFF) return Error.MessageTooLong;
-            const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
+            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], @intCast(rdlen), .big);
             self.countRecord();
         }
 
@@ -948,6 +952,7 @@ pub const Message = struct {
         /// 写入 RRSIG 记录（RFC 4034）。signer name 不压缩；labels ≤ 127 且 signature 非空。
         pub fn addRRSIGRecord(self: *Builder, name: []const u8, ttl: u32, sig: Rrsig) !void {
             if (sig.labels > 127 or sig.signature.len == 0) return Error.InvalidRData;
+            if (sig.signature.len > 0xFFFF) return Error.MessageTooLong;
             const snap = self.snapshot();
             errdefer self.restore(snap);
             try self.beginDataRecord();
@@ -965,11 +970,12 @@ pub const Message = struct {
             try self.writeU32(sig.inception);
             try self.writeU16(sig.key_tag);
             try self.writeNameRaw(sig.signer); // RFC 4034 §3.1.7: 不得压缩
+            const rdlen = (self.pos - rdlen_pos - 2) + sig.signature.len;
+            if (rdlen > 0xFFFF) return Error.MessageTooLong;
             try self.ensureCapacity(sig.signature.len);
             @memcpy(self.buf[self.pos..][0..sig.signature.len], sig.signature);
             self.pos += sig.signature.len;
-            if (self.pos - rdlen_pos - 2 > 0xFFFF) return Error.MessageTooLong;
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], @intCast(self.pos - rdlen_pos - 2), .big);
+            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], @intCast(rdlen), .big);
             self.countRecord();
         }
 
@@ -3389,14 +3395,15 @@ test "Builder enforces SVCB/HTTPS AliasMode and DNSKEY/CDNSKEY protocol=3 (#26, 
     var buf: [512]u8 = undefined;
     var b = try Message.Builder.init(&buf);
 
-    // 1. AliasMode 拒绝根目标 "." / "" 与任何非空 SvcParams（含合法与畸形参数）
-    try std.testing.expectError(error.InvalidRData, b.addHTTPSRecord("example.com", 60, 0, ".", ""));
-    try std.testing.expectError(error.InvalidRData, b.addSVCBRecord("example.com", 60, 0, "", ""));
+    // 1. AliasMode 拒绝任何非空 SvcParams（含合法与畸形参数），同时按 RFC 9460 §2.5.1 允许根目标 "." / ""
     try std.testing.expectError(error.InvalidRData, b.addHTTPSRecord("example.com", 60, 0, "alias.example", "\x00\x03\x00\x02\x01\xbb"));
     try std.testing.expectError(error.InvalidRData, b.addSVCBRecord("example.com", 60, 0, "alias.example", "\x00\x02\x00\x00\x00\x01\x00\x00"));
+    try std.testing.expectError(error.InvalidRData, b.addHTTPSRecord("example.com", 60, 0, ".", "\x00\x03\x00\x02\x01\xbb"));
     try std.testing.expectEqual(@as(usize, 12), b.pos); // 失败不污染状态
 
-    // AliasMode 非根目标 + 空参数允许，且支持含转义点标签 "\."（非根）
+    // AliasMode 根目标 "." / ""（表示服务不可用，RFC 9460 §2.5.1）、非根目标与转义点标签 "\." 均合法
+    try b.addHTTPSRecord("example.com", 60, 0, ".", "");
+    try b.addSVCBRecord("example.com", 60, 0, "", "");
     try b.addHTTPSRecord("example.com", 60, 0, "alias.example", "");
     try b.addSVCBRecord("example.com", 60, 0, "\\.", "");
     // ServiceMode 允许根目标 "." 与合法 SvcParams
@@ -3412,6 +3419,16 @@ test "Builder enforces SVCB/HTTPS AliasMode and DNSKEY/CDNSKEY protocol=3 (#26, 
     const pkt = b.finish(.{ .id = 1, .qr = 1, .aa = 1 });
     var secs = (try Message.parse(pkt)).sections();
     var nbuf: [256]u8 = undefined;
+
+    const rd_root_https = try secs.parseRData((try secs.nextAnswer()).?);
+    try std.testing.expectEqual(@as(u16, 0), rd_root_https.HTTPS.priority);
+    try std.testing.expectEqualStrings(".", try rd_root_https.HTTPS.target.str(&nbuf));
+    try std.testing.expectEqual(@as(usize, 0), rd_root_https.HTTPS.params.len);
+
+    const rd_root_svcb = try secs.parseRData((try secs.nextAnswer()).?);
+    try std.testing.expectEqual(@as(u16, 0), rd_root_svcb.SVCB.priority);
+    try std.testing.expectEqualStrings(".", try rd_root_svcb.SVCB.target.str(&nbuf));
+    try std.testing.expectEqual(@as(usize, 0), rd_root_svcb.SVCB.params.len);
 
     const rd_alias = try secs.parseRData((try secs.nextAnswer()).?);
     try std.testing.expectEqual(@as(u16, 0), rd_alias.HTTPS.priority);
@@ -3436,6 +3453,24 @@ test "Builder enforces SVCB/HTTPS AliasMode and DNSKEY/CDNSKEY protocol=3 (#26, 
     const raw_dk_rr = (try secs.nextAnswer()).?;
     try std.testing.expectError(error.InvalidRData, secs.parseRData(raw_dk_rr));
     try secs.expectEnd();
+
+    // 3. 超 65535 字节 RDATA 在 TXT / RRSIG 上与 CAA / DNSKEY 一致返回 MessageTooLong
+    const huge = try std.testing.allocator.alloc(u8, 65536);
+    defer std.testing.allocator.free(huge);
+    @memset(huge, 'a');
+    var b_len = try Message.Builder.init(&buf);
+    try std.testing.expectError(error.MessageTooLong, b_len.addTXTRecord("example.com", 60, huge));
+    try std.testing.expectError(error.MessageTooLong, b_len.addRRSIGRecord("example.com", 60, .{
+        .type_covered = 1,
+        .algorithm = 8,
+        .labels = 2,
+        .original_ttl = 60,
+        .expiration = 1,
+        .inception = 0,
+        .key_tag = 1,
+        .signer = "example.com",
+        .signature = huge,
+    }));
 }
 
 test "SectionParser rolls back pos and remaining counts on OPT / section failures (#27)" {

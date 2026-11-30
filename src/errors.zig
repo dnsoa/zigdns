@@ -11,7 +11,6 @@ pub const Error = error{
     InvalidClass,
     BufferTooSmall,
     UnknownType,
-    UnknownClass,
     InvalidOffset,
     MessageTooLong,
     MultipleOptRecords, // RFC 6891 §6.1.1: 报文含多个 OPT 记录 → FORMERR

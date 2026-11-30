@@ -16,12 +16,12 @@ pub fn main() !void {
     try builder.addARecord("example.com", 3600, [_]u8{ 93, 184, 216, 34 });
     std.debug.print("Added A record answer: 93.184.216.34\n", .{});
 
-    // 添加 AAAA 记录回答
+    // 添加 AAAA 记录回答 (RFC 3849 文档地址段 2001:db8::/32)
     try builder.addAAAARecord("example.com", 3600, [_]u8{
-        0x20, 0x01, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
     });
-    std.debug.print("Added AAAA record answer: 2001:408::\n", .{});
+    std.debug.print("Added AAAA record answer: 2001:db8::1\n", .{});
 
     // 添加 TXT 记录
     try builder.addTXTRecord("example.com", 3600, "v=spf1 -all");

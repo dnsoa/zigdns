@@ -80,7 +80,7 @@ pub const NameCursor = struct {
         }
         while (true) {
             const bounded_wire = has_limit and !self.has_wire_end;
-            const limit = if (bounded_wire) self.wire_limit else self.buffer.len;
+            const limit = if (bounded_wire) @min(self.wire_limit, self.buffer.len) else self.buffer.len;
             if (self.pos >= limit) {
                 return if (bounded_wire) error.InvalidRData else error.PacketTooShort;
             }
@@ -1123,6 +1123,12 @@ test "NameCursor.next works with allow_pointers = false without wire_limit" {
     var trunc_cur = NameCursor.init("\x07exa", 0);
     trunc_cur.allow_pointers = false;
     try std.testing.expectError(error.PacketTooShort, trunc_cur.next());
+
+    // 外部调用方若配置 wire_limit 超过 buffer.len，step 必须钳位到 buffer.len，不得越界 panic
+    var over_limit_cur = NameCursor.init("\x07exa", 0);
+    over_limit_cur.has_wire_limit = true;
+    over_limit_cur.wire_limit = 9999;
+    try std.testing.expectError(error.InvalidRData, over_limit_cur.next());
 }
 
 test "NameCursor and skipName report MalformedName for reserved label types (0x40..0xBF)" {
