@@ -226,6 +226,33 @@ fn benchmarkEncode() !void {
     reportVsBaseline("encode repeated owner names", baseline.elapsed_ns, iterations, repeated_names.elapsed_ns, iterations);
 
     reportSlowdown("repeated names encode vs single question", query_encode.elapsed_ns, repeated_names.elapsed_ns);
+
+    const EchoReplyContext = struct {
+        query: [QUERY_PACKET.len]u8 = QUERY_PACKET.*,
+        buffer: [512]u8 = undefined,
+    };
+    var echo_context = EchoReplyContext{};
+
+    const echo_reply = try runBenchmark(EchoReplyContext, usize, &echo_context, iterations, struct {
+        fn run(context: *EchoReplyContext, iteration: usize) !usize {
+            var parser = dns.MessageParser.init(&context.query);
+            const q = (try parser.nextQuestion()).?;
+            var builder = try dns.Message.CompactBuilder.init(&context.buffer);
+            try builder.addQuestionFrom(&context.query, q);
+            try builder.addARecord("example.com", 60, [_]u8{ 93, 184, 216, 34 });
+            try builder.addARecord("example.com", 60, [_]u8{ 93, 184, 216, @truncate(35 + (iteration & 0x0f)) });
+            const packet = builder.finish(.{
+                .id = @truncate(iteration),
+                .rd = 1,
+                .aa = 1,
+                .qr = 1,
+            });
+            mem.doNotOptimizeAway(packet.ptr);
+            return packet.len + packet[packet.len - 1];
+        }
+    }.run);
+    reportBenchmark("echo question + 2x A reply (CompactBuilder)", iterations, echo_reply.elapsed_ns);
+    reportVsBaseline("echo question + 2x A reply (CompactBuilder)", baseline.elapsed_ns, iterations, echo_reply.elapsed_ns, iterations);
 }
 
 fn benchmarkSectionParsing() !void {

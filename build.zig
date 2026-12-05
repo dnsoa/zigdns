@@ -41,6 +41,31 @@ pub fn build(b: *std.Build) void {
     const fuzz_step = b.step("fuzz", "Run fuzz tests (append --fuzz to actually fuzz)");
     fuzz_step.dependOn(&run_fuzz_tests.step);
 
+    // === eBPF 交叉编译门禁（校验 512B 栈上限与零不受支持内置符号） ===
+    const bpf_target = b.resolveTargetQuery(.{
+        .cpu_arch = .bpfel,
+        .os_tag = .freestanding,
+    });
+    const bpf_dns_module = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = bpf_target,
+        .optimize = .ReleaseFast,
+    });
+    const bpf_check_module = b.createModule(.{
+        .root_source_file = b.path("src/bpf_check.zig"),
+        .target = bpf_target,
+        .optimize = .ReleaseFast,
+    });
+    bpf_check_module.addImport("dns", bpf_dns_module);
+    const bpf_obj = b.addObject(.{
+        .name = "zigdns-bpf-check",
+        .root_module = bpf_check_module,
+    });
+    _ = bpf_obj.getEmittedBin();
+    test_step.dependOn(&bpf_obj.step);
+    const bpf_step = b.step("bpf", "Verify bpfel-freestanding compilation and 512B stack bounds");
+    bpf_step.dependOn(&bpf_obj.step);
+
     // === 性能基准测试 ===
     // 必须为基准单独创建 ReleaseFast 的 dns 模块：公开导出的 dns_module 跟随用户 -Doptimize（默认 Debug），
     // 直接复用会导致 `zig build bench` 把被测库编译为 -Odebug。

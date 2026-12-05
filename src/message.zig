@@ -14,7 +14,8 @@ const validateSvcParams = @import("rdata.zig").validateSvcParams;
 const validateOptOptionsForEncode = @import("rdata.zig").validateOptOptionsForEncode;
 const NameCursor = @import("name.zig").NameCursor;
 const DecodedPresentationName = @import("name.zig").DecodedPresentationName;
-const decodePresentationName = @import("name.zig").decodePresentationName;
+const decodePresentationWire = @import("name.zig").decodePresentationWire;
+const MESSAGE_POINTER_FLOOR = @import("name.zig").MESSAGE_POINTER_FLOOR;
 
 /// 压缩表槽位数。NSEC 链、大量胶水记录、ANY 应答很容易写出几十个不同后缀；
 /// 表一满后续名字只能整名展开，报文变大 -> TC -> 退回 TCP。
@@ -117,6 +118,7 @@ pub const SectionParser = struct {
 
     pub fn skipAdditionals(self: *SectionParser) Error!void {
         if (self.qd_rem != 0 or self.an_rem != 0 or self.ns_rem != 0) return error.InvalidRecordOrder;
+        if (self.ar_rem == 0) return;
         const saved_pos = self.parser.pos;
         const saved_ar = self.ar_rem;
         const saved_opt = self.opt_edns;
@@ -133,21 +135,21 @@ pub const SectionParser = struct {
         return self.opt_edns;
     }
 
-    pub fn parseRData(self: *const SectionParser, rr: ResourceRecord) Error!RData {
+    pub inline fn parseRData(self: *const SectionParser, rr: ResourceRecord) Error!RData {
         return self.parser.parseRData(rr);
     }
 
     /// 解析 RFC 2136 UPDATE 报文中 PREREQUISITE（`nextAnswer`）与 UPDATE（`nextAuthority`）分区的 RDATA；
     /// ADDITIONAL 分区（`nextAdditional`）仍请使用 `parseRData`（OPT 走 `edns()`）。
-    pub fn parseUpdateRData(self: *const SectionParser, rr: ResourceRecord) Error!?RData {
+    pub inline fn parseUpdateRData(self: *const SectionParser, rr: ResourceRecord) Error!?RData {
         return self.parser.parseUpdateRData(rr);
     }
 
-    pub fn formatNameAt(self: *const SectionParser, offset: usize, out_buf: []u8) Error![]const u8 {
+    pub inline fn formatNameAt(self: *const SectionParser, offset: usize, out_buf: []u8) Error![]const u8 {
         return self.parser.formatNameAt(offset, out_buf);
     }
 
-    pub fn nameEqualsAt(self: *const SectionParser, offset: usize, expected: []const u8) Error!bool {
+    pub inline fn nameEqualsAt(self: *const SectionParser, offset: usize, expected: []const u8) Error!bool {
         return self.parser.nameEqualsAt(offset, expected);
     }
 
@@ -219,1330 +221,1505 @@ pub const Message = struct {
         return secs.edns();
     }
 
-    /// 高性能响应构造器
-    pub const Builder = struct {
-        const BUCKET_COUNT = 64;
-        const BUCKET_MASK: u8 = BUCKET_COUNT - 1;
-        const BUCKET_THRESHOLD: u8 = 16; // <16 项走 L1 顺序扫描（免掉 init 清零开销），≥16 项惰性建桶转 O(1)
-        const EMPTY_BUCKET: u8 = 0xFF;
-        // 紧凑无填充 8 字节槽位（128 × 8 = 1024B，较 16B 对齐布局减半）；命中后由 nameMatchesWireAt 逐字节核验防碰撞。
-        const CompressionEntry = struct {
-            hash: u32,
-            pos: u16,
-            prev: u8,
-            bucket: u8,
-        };
+    pub const RrsigSpec = struct {
+        type_covered: u16,
+        algorithm: u8,
+        labels: u8,
+        original_ttl: u32,
+        expiration: u32,
+        inception: u32,
+        key_tag: u16,
+        signer: []const u8,
+        signature: []const u8,
+    };
 
-        buf: []u8, // DNS 报文区域（TCP 时为 dest[2..]）
-        dest: []u8, // 完整目标缓冲区（含可能的 2 字节 TCP 长度前缀）
-        prefix_len: usize, // DNS 报文前保留字节数：0=UDP, 2=TCP
-        pos: usize,
-        // 压缩指针表：小报文零初始化顺序扫描，多名字大报文自动切换 64 桶 O(1) 索引
-        compression_table: [MAX_COMPRESSION]CompressionEntry,
-        compression_buckets: [BUCKET_COUNT]u8,
-        compression_count: u8,
-        // 首个非根名字仅记录偏移（0 表示无），延迟到第 2 个名字实际查表时再建后缀哈希，使单问题查询零哈希开销
-        first_unindexed_pos: u16,
-        section: Section, // 当前分区，用于自动计数
-        opt_added: bool, // RFC 6891 §6.1.1: 一个报文至多一个 OPT 记录
-        implicit_opt_section: bool, // addOptRecord 隐式跳到 .additional 后的保护锁，防后续误写回答变 NODATA
-        tsig_added: bool, // RFC 8945 §5.1: TSIG 必须是附加区最后一条记录，其后禁止再追加任何记录
-        // setEdns 预留字节数（0 表示无预留；>0 时完整 OPT 记录已冻结编码于 buf[buf.len - reserved_bytes .. buf.len]）
-        reserved_bytes: u16,
-        qd: u16,
-        an: u16,
-        ns: u16,
-        ar: u16,
+    pub const Nsec3Spec = struct {
+        hash_algorithm: u8,
+        flags: u8,
+        iterations: u16,
+        salt: []const u8,
+        next_hashed_owner: []const u8,
+        types: []const u16, // 升序去重
+    };
 
-        pub inline fn init(dest: []u8) Error!Builder {
-            return initFramed(dest, 0);
-        }
+    /// 默认高性能响应构造器（128 槽位后缀压缩表）。
+    pub const Builder = CustomBuilder(MAX_COMPRESSION);
 
-        /// 构造 TCP 报文：预留 2 字节长度前缀，DNS 报文写入 dest[2..]，用 finishTcp 收尾。
-        pub inline fn initTcp(dest: []u8) Error!Builder {
-            return initFramed(dest, 2);
-        }
+    /// 紧凑零表响应构造器（结构体仅 64B，可直接放上 eBPF/XDP 512B 栈；仍支持首名与最近名 `0xC0XX` 指针压缩）。
+    pub const CompactBuilder = CustomBuilder(0);
 
-        inline fn initFramed(dest: []u8, prefix_len: usize) Error!Builder {
-            // DNS 报文区必须至少容纳 12 字节 header，否则 finish 回填 header 会越界。
-            if (dest.len < prefix_len + 12) return Error.BufferTooSmall;
-            // DNS 报文上限 65535（偏移/压缩指针以 u16 计）。即使 dest 更大也把可写区
-            // 截到 65535，防止 pos 超过 0xFFFF 时压缩表 pos 的 u16 @intCast 溢出（UB）。
-            const avail = @min(dest.len - prefix_len, 0xFFFF);
-            return .{
-                .buf = dest[prefix_len .. prefix_len + avail],
-                .dest = dest,
-                .prefix_len = prefix_len,
-                .pos = 12, // 跳过 header 空间（相对 DNS 报文起始）
-                .compression_table = undefined,
-                .compression_buckets = undefined,
-                .compression_count = 0,
-                .first_unindexed_pos = 0,
-                .section = .question, // 初始位于 question；首次写数据 RR 自动推进到 .answer
-                .opt_added = false,
-                .implicit_opt_section = false,
-                .tsig_added = false,
-                .reserved_bytes = 0,
-                .qd = 0,
-                .an = 0,
-                .ns = 0,
-                .ar = 0,
+    /// 参数化压缩表容量的报文构造器（`0 <= max_compression <= 128`）。
+    pub fn CustomBuilder(comptime max_compression: usize) type {
+        comptime std.debug.assert(max_compression <= MAX_COMPRESSION);
+        return struct {
+            const Self = @This();
+            const BUCKET_COUNT = if (max_compression > 16) 64 else 0;
+            const BUCKET_MASK: u8 = if (BUCKET_COUNT > 0) BUCKET_COUNT - 1 else 0;
+            pub const BUCKET_THRESHOLD: u8 = 16;
+            const EMPTY_BUCKET: u8 = 0xFF;
+
+            const CompressionEntry = struct {
+                hash: u32,
+                pos: u16,
+                prev: u8,
+                bucket: u8,
             };
-        }
 
-        /// 就地重置为 UDP 报文构造器，供高频请求循环复用同一栈上 `Builder` 实例。
-        pub fn reset(self: *Builder, dest: []u8) Error!void {
-            return self.resetFramed(dest, 0);
-        }
+            pub const Rrsig = RrsigSpec;
+            pub const Nsec3 = Nsec3Spec;
 
-        /// 就地重置为 TCP 组帧报文构造器（预留 2 字节长度前缀）。
-        pub fn resetTcp(self: *Builder, dest: []u8) Error!void {
-            return self.resetFramed(dest, 2);
-        }
-
-        fn resetFramed(self: *Builder, dest: []u8, prefix_len: usize) Error!void {
-            if (dest.len < prefix_len + 12) return Error.BufferTooSmall;
-            const avail = @min(dest.len - prefix_len, 0xFFFF);
-            self.buf = dest[prefix_len .. prefix_len + avail];
-            self.dest = dest;
-            self.prefix_len = prefix_len;
-            self.pos = 12;
-            self.compression_count = 0;
-            self.first_unindexed_pos = 0;
-            self.section = .question;
-            self.opt_added = false;
-            self.implicit_opt_section = false;
-            self.tsig_added = false;
-            self.reserved_bytes = 0;
-            self.qd = 0;
-            self.an = 0;
-            self.ns = 0;
-            self.ar = 0;
-        }
-
-        // 轻量快照：仅保存 add* 作用域内可变状态（移除 112B reserved_edns/reserved_bytes 冗余拷贝）。
-        const Snapshot = struct {
+            buf: []u8, // DNS 报文区域（TCP 时为 dest[2..]）
+            dest: []u8, // 完整目标缓冲区（含可能的 2 字节 TCP 长度前缀）
             pos: usize,
-            first_unindexed_pos: u16,
+            prefix_len: u8, // DNS 报文前保留字节数：0=UDP, 2=TCP
             compression_count: u8,
-            section: Section,
-            opt_added: bool,
-            implicit_opt_section: bool,
-            tsig_added: bool,
-        };
+            section: Section, // 当前分区，用于自动计数
+            opt_added: bool, // RFC 6891 §6.1.1: 一个报文至多一个 OPT 记录
+            implicit_opt_section: bool, // addOptRecord 隐式跳到 .additional 后的保护锁，防后续误写回答变 NODATA
+            tsig_added: bool, // RFC 8945 §5.1: TSIG 必须是附加区最后一条记录，其后禁止再追加任何记录
+            first_wire_clean: bool, // first_unindexed_pos 名字标签内是否不含 '.' / '\\'
+            last_wire_clean: bool, // last_wire_pos 名字标签内是否不含 '.' / '\\'
+            // 首个非根名字仅记录偏移（0 表示无），延迟到第 2 个不同名字查表时再建后缀哈希
+            first_unindexed_pos: u16,
+            // 最近写出的可复用域名偏移（0 表示无），覆盖同名 RRset 与 QNAME 回显直出 0xC0XX
+            last_wire_pos: u16,
+            // setEdns 预留字节数（0 表示无预留；>0 时完整 OPT 记录已冻结编码于 buf[buf.len - reserved_bytes .. buf.len]）
+            reserved_bytes: u16,
+            qd: u16,
+            an: u16,
+            ns: u16,
+            ar: u16,
+            compression_table: [max_compression]CompressionEntry,
+            compression_buckets: [BUCKET_COUNT]u8,
 
-        inline fn snapshot(self: *const Builder) Snapshot {
-            return .{
-                .pos = self.pos,
-                .first_unindexed_pos = self.first_unindexed_pos,
-                .compression_count = self.compression_count,
-                .section = self.section,
-                .opt_added = self.opt_added,
-                .implicit_opt_section = self.implicit_opt_section,
-                .tsig_added = self.tsig_added,
-            };
-        }
-
-        /// 回滚到快照（用于 add* 失败时保持原子性，使截断可安全恢复）。
-        /// 包含 section、惰性首名偏移与桶链逆序摘除，使失败后状态完全复原。
-        fn restore(self: *Builder, s: Snapshot) void {
-            if (self.compression_count > BUCKET_THRESHOLD) {
-                while (self.compression_count > s.compression_count and self.compression_count > BUCKET_THRESHOLD) {
-                    self.compression_count -= 1;
-                    const entry = self.compression_table[self.compression_count];
-                    self.compression_buckets[entry.bucket] = entry.prev;
-                }
+            pub inline fn init(dest: []u8) Error!Self {
+                return initFramed(dest, 0);
             }
-            self.compression_count = s.compression_count;
-            self.first_unindexed_pos = s.first_unindexed_pos;
-            self.pos = s.pos;
-            self.section = s.section;
-            self.opt_added = s.opt_added;
-            self.implicit_opt_section = s.implicit_opt_section;
-            self.tsig_added = s.tsig_added;
-        }
 
-        /// 切换当前分区（后续 RR 计入 answer/authority/additional）。分区只能向后推进；
-        /// 回退返回 error.InvalidRecordOrder（调用方误用，不做 UB）。
-        pub fn setSection(self: *Builder, s: Section) !void {
-            if (@backingInt(s) < @backingInt(self.section)) return Error.InvalidRecordOrder;
-            self.section = s;
-            if (s == .additional) self.implicit_opt_section = false;
-        }
-
-        fn beginDataRecord(self: *Builder) Error!void {
-            if (self.tsig_added or self.implicit_opt_section) return Error.InvalidRecordOrder;
-            if (self.section == .question) self.section = .answer;
-        }
-
-        inline fn hashWireSuffix(suffix_wire: []const u8) u32 {
-            return @truncate(std.hash.Wyhash.hash(0, suffix_wire));
-        }
-
-        /// 校验 buf[pos..] 处已写入的线格式域名是否逐字节等于展开后的线格式后缀 `suffix_wire`（不含末尾根 0）。
-        /// 用于压缩指针复用前的字节级确认（防 32 位哈希碰撞，保持 0x20 大小写严格一致，同时天然支持含 '.' 或转义字节的标签）。
-        fn nameMatchesWireAt(self: *const Builder, pos: u16, suffix_wire: []const u8) bool {
-            var read: usize = pos;
-            var exp: usize = 0;
-            while (read < self.pos) {
-                const len = self.buf[read];
-                if (len == 0) return exp == suffix_wire.len;
-                if (len & 0xC0 == 0xC0) {
-                    if (read + 2 > self.pos) return false;
-                    const target = (@as(usize, len & 0x3F) << 8) | self.buf[read + 1];
-                    if (target >= read) return false; // 只允许向更早偏移跳（防环）
-                    read = target;
-                    continue;
-                }
-                if (len > 63 or read + 1 + len > self.pos) return false;
-                const seg_len = 1 + @as(usize, len);
-                if (exp + seg_len > suffix_wire.len) return false;
-                if (!mem.eql(u8, self.buf[read .. read + seg_len], suffix_wire[exp .. exp + seg_len])) return false;
-                exp += seg_len;
-                read += seg_len;
+            /// 构造 TCP 报文：预留 2 字节长度前缀，DNS 报文写入 dest[2..]，用 finishTcp 收尾。
+            pub inline fn initTcp(dest: []u8) Error!Self {
+                return initFramed(dest, 2);
             }
-            return false;
-        }
 
-        fn countRecord(self: *Builder) void {
-            switch (self.section) {
-                .question => self.qd += 1,
-                .answer => self.an += 1,
-                .authority => self.ns += 1,
-                .additional => self.ar += 1,
+            inline fn initFramed(dest: []u8, prefix_len: u8) Error!Self {
+                if (dest.len < @as(usize, prefix_len) + 12) return Error.BufferTooSmall;
+                const avail = @min(dest.len - prefix_len, 0xFFFF);
+                return .{
+                    .buf = dest[prefix_len .. prefix_len + avail],
+                    .dest = dest,
+                    .pos = 12,
+                    .prefix_len = prefix_len,
+                    .compression_count = 0,
+                    .section = .question,
+                    .opt_added = false,
+                    .implicit_opt_section = false,
+                    .tsig_added = false,
+                    .first_wire_clean = false,
+                    .last_wire_clean = false,
+                    .first_unindexed_pos = 0,
+                    .last_wire_pos = 0,
+                    .reserved_bytes = 0,
+                    .qd = 0,
+                    .an = 0,
+                    .ns = 0,
+                    .ar = 0,
+                    .compression_table = undefined,
+                    .compression_buckets = undefined,
+                };
             }
-        }
 
-        inline fn ensureCapacity(self: *Builder, need: usize) !void {
-            const limit = self.buf.len -| self.reserved_bytes;
-            if (need > limit -| self.pos) return Error.BufferTooSmall;
-        }
-
-        fn validateOptRdata(rdata: []const u8) Error!void {
-            _ = try validateOptOptionsForEncode(rdata);
-        }
-
-        /// 写入 A 记录
-        pub fn addARecord(self: *Builder, name: []const u8, ttl: u32, ip: [4]u8) !void {
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.A));
-            try self.writeU16(1); // Class IN
-            try self.writeU32(ttl);
-            try self.writeU16(4); // RDLength
-            try self.ensureCapacity(4);
-            @memcpy(self.buf[self.pos..][0..4], &ip);
-            self.pos += 4;
-            self.countRecord();
-        }
-
-        /// 写入 AAAA 记录
-        pub fn addAAAARecord(self: *Builder, name: []const u8, ttl: u32, ip: [16]u8) !void {
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.AAAA));
-            try self.writeU16(1); // Class IN
-            try self.writeU32(ttl);
-            try self.writeU16(16); // RDLength
-            try self.ensureCapacity(16);
-            @memcpy(self.buf[self.pos..][0..16], &ip);
-            self.pos += 16;
-            self.countRecord();
-        }
-
-        /// 写入 CNAME 记录
-        pub fn addCNAMERecord(self: *Builder, name: []const u8, ttl: u32, cname: []const u8) !void {
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.CNAME));
-            try self.writeU16(1); // Class IN
-            try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0); // 占位 RDLength
-            try self.writeName(cname); // RFC 1035 允许压缩 CNAME 的 rdata 域名
-            const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
-            self.countRecord();
-        }
-
-        /// 写入 MX 记录
-        pub fn addMXRecord(self: *Builder, name: []const u8, ttl: u32, preference: u16, exchange: []const u8) !void {
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.MX));
-            try self.writeU16(1); // Class IN
-            try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0); // 占位 RDLength
-            try self.writeU16(preference);
-            try self.writeName(exchange); // RFC 1035 允许压缩 MX 的 exchange
-            const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
-            self.countRecord();
-        }
-
-        /// 写入 NS 记录
-        pub fn addNSRecord(self: *Builder, name: []const u8, ttl: u32, nsdname: []const u8) !void {
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.NS));
-            try self.writeU16(1); // Class IN
-            try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0); // 占位 RDLength
-            try self.writeName(nsdname); // RFC 1035 允许压缩 NS 的 rdata 域名
-            const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
-            self.countRecord();
-        }
-
-        /// 写入 PTR 记录
-        pub fn addPTRRecord(self: *Builder, name: []const u8, ttl: u32, ptrdname: []const u8) !void {
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.PTR));
-            try self.writeU16(1); // Class IN
-            try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0); // 占位 RDLength
-            try self.writeName(ptrdname); // RFC 1035 允许压缩 PTR 的 rdata 域名
-            const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
-            self.countRecord();
-        }
-
-        /// 写入单个 character-string（1 字节长度前缀 + 内容），内容须 ≤255 字节。
-        fn writeCharString(self: *Builder, s: []const u8) !void {
-            if (s.len > 255) return Error.InvalidRData;
-            try self.ensureCapacity(1 + s.len);
-            self.buf[self.pos] = @intCast(s.len);
-            @memcpy(self.buf[self.pos + 1 ..][0..s.len], s);
-            self.pos += 1 + s.len;
-        }
-
-        /// 写入 TXT 记录（RFC 1035 §3.3.14）。
-        /// 将 txt 作为单个逻辑值，自动切分为 ≤255 字节的 character-string；
-        /// 空文本写为单个零长 character-string。
-        pub fn addTXTRecord(self: *Builder, name: []const u8, ttl: u32, txt: []const u8) !void {
-            if (txt.len > 0xFFFF) return Error.MessageTooLong;
-            const rdlen: usize = if (txt.len == 0) 1 else txt.len + (txt.len + 254) / 255;
-            if (rdlen > 0xFFFF) return Error.MessageTooLong;
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.TXT));
-            try self.writeU16(1); // Class IN
-            try self.writeU32(ttl);
-            try self.writeU16(@intCast(rdlen));
-            if (txt.len == 0) {
-                try self.writeCharString("");
-            } else {
-                var remaining = txt;
-                while (remaining.len > 0) {
-                    const chunk = @min(remaining.len, 255);
-                    try self.writeCharString(remaining[0..chunk]);
-                    remaining = remaining[chunk..];
-                }
+            /// 就地重置为 UDP 报文构造器，供高频请求循环或 eBPF per-CPU map 指针直接初始化复用。
+            pub fn reset(self: *Self, dest: []u8) Error!void {
+                return self.resetFramed(dest, 0);
             }
-            self.countRecord();
-        }
 
-        /// 写入 TXT 记录，strings 为显式的多个 character-string，每段须 ≤255 字节。
-        pub fn addTXTRecordStrings(self: *Builder, name: []const u8, ttl: u32, strings: []const []const u8) !void {
-            var rdlen: usize = 0;
-            if (strings.len == 0) {
-                rdlen = 1;
-            } else {
-                for (strings) |s| {
-                    if (s.len > 255) return Error.InvalidRData;
-                    rdlen += 1 + s.len;
-                    if (rdlen > 0xFFFF) return Error.MessageTooLong;
-                }
+            /// 就地重置为 TCP 组帧报文构造器（预留 2 字节长度前缀）。
+            pub fn resetTcp(self: *Self, dest: []u8) Error!void {
+                return self.resetFramed(dest, 2);
             }
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.TXT));
-            try self.writeU16(1); // Class IN
-            try self.writeU32(ttl);
-            try self.writeU16(@intCast(rdlen));
-            if (strings.len == 0) {
-                try self.writeCharString(""); // 至少一段
-            } else {
-                for (strings) |s| try self.writeCharString(s);
-            }
-            self.countRecord();
-        }
 
-        /// 写入 SOA 记录
-        pub fn addSOARecord(
-            self: *Builder,
-            name: []const u8,
-            ttl: u32,
-            mname: []const u8,
-            rname: []const u8,
-            serial: u32,
-            refresh: u32,
-            retry: u32,
-            expire: u32,
-            minimum: u32,
-        ) !void {
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.SOA));
-            try self.writeU16(1); // Class IN
-            try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0); // 占位 RDLength
-            try self.writeName(mname); // RFC 1035 允许压缩 SOA 的 mname/rname
-            try self.writeName(rname);
-            try self.writeU32(serial);
-            try self.writeU32(refresh);
-            try self.writeU32(retry);
-            try self.writeU32(expire);
-            try self.writeU32(minimum);
-            const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
-            self.countRecord();
-        }
-
-        /// 写入 SRV 记录
-        pub fn addSRVRecord(
-            self: *Builder,
-            name: []const u8,
-            ttl: u32,
-            priority: u16,
-            weight: u16,
-            port: u16,
-            target: []const u8,
-        ) !void {
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.SRV));
-            try self.writeU16(1); // Class IN
-            try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0); // 占位 RDLength
-            try self.writeU16(priority);
-            try self.writeU16(weight);
-            try self.writeU16(port);
-            try self.writeNameRaw(target); // RFC 2782: SRV target 不得压缩
-            const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
-            self.countRecord();
-        }
-
-        /// 通用记录写入（RFC 3597）：type/class 为原始 u16，RDATA 原样写入。
-        /// 用于本库未建模的类型、非 IN class、以及需按 RFC 3597 §4 视 RDATA 为不透明
-        /// （其中的域名不得压缩）的场景。owner name 仍照常压缩。
-        ///
-        /// - rtype == 41 (OPT)：同样受「至多一个 OPT、仅附加区、单字节根 owner、选项无重复/畸形」约束（RFC 6891 §6.1.1）；
-        /// - rtype == 250 (TSIG)：按 RFC 8945 §5.1 仅允许位于 `.additional` 分区末尾；若此前调用了 `setEdns` 预留 OPT，
-        ///   会自动先将预留 OPT 落盘再写入 TSIG（失败时一并原子回滚），保证线上顺序为 `[..., OPT, TSIG]`，且 TSIG 之后禁止再追加任何记录。
-        pub fn addRecordRaw(self: *Builder, name: []const u8, rtype: u16, class: u16, ttl: u32, rdata: []const u8) !void {
-            if (rdata.len > 0xFFFF) return Error.MessageTooLong;
-            if (self.tsig_added) return Error.InvalidRecordOrder;
-            const saved_res_bytes = self.reserved_bytes;
-            const saved_ar = self.ar;
-            const snap = self.snapshot();
-            errdefer {
-                if (saved_res_bytes != 0 and self.reserved_bytes == 0) {
-                    const opt_len: usize = saved_res_bytes;
-                    mem.copyBackwards(
-                        u8,
-                        self.buf[self.buf.len - opt_len .. self.buf.len],
-                        self.buf[snap.pos..][0..opt_len],
-                    );
-                }
-                self.restore(snap);
-                self.reserved_bytes = saved_res_bytes;
-                self.ar = saved_ar;
-            }
-            if (rtype == @backingInt(Type.OPT)) {
-                if (self.opt_added) return Error.MultipleOptRecords;
-                if (self.section != .additional or self.implicit_opt_section) return Error.InvalidRecordOrder;
-                if (name.len != 0 and !mem.eql(u8, name, ".")) return Error.MalformedName;
-                try validateOptRdata(rdata);
-                self.opt_added = true;
-            } else if (rtype == @backingInt(Type.TSIG)) {
-                if (self.section != .additional or self.implicit_opt_section) return Error.InvalidRecordOrder;
-                self.flushEdns();
-            } else {
-                try self.beginDataRecord();
-            }
-            try self.writeName(name);
-            try self.writeU16(rtype);
-            try self.writeU16(class);
-            try self.writeU32(ttl);
-            try self.writeU16(@intCast(rdata.len));
-            try self.ensureCapacity(rdata.len);
-            @memcpy(self.buf[self.pos..][0..rdata.len], rdata);
-            self.pos += rdata.len;
-            if (rtype == @backingInt(Type.TSIG)) self.tsig_added = true;
-            self.countRecord();
-        }
-
-        /// 写入 DNAME 记录（RFC 6672 §2.1）：target 不得压缩，后缀可供后续记录复用。
-        pub fn addDNAMERecord(self: *Builder, name: []const u8, ttl: u32, target: []const u8) !void {
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.DNAME));
-            try self.writeU16(1);
-            try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0);
-            try self.writeNameRaw(target);
-            const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
-            self.countRecord();
-        }
-
-        /// 写入 HINFO 记录（RFC 1035 §3.3.2 / RFC 8482）：cpu 与 os 各为一个 ≤255 字节的 character-string。
-        pub fn addHINFORecord(self: *Builder, name: []const u8, ttl: u32, cpu: []const u8, os: []const u8) !void {
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.HINFO));
-            try self.writeU16(1);
-            try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0);
-            try self.writeCharString(cpu);
-            try self.writeCharString(os);
-            const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
-            self.countRecord();
-        }
-
-        /// 写入 SSHFP 记录（RFC 4255 §3.1）：fingerprint 不可为空。
-        pub fn addSSHFPRecord(self: *Builder, name: []const u8, ttl: u32, algorithm: u8, fp_type: u8, fingerprint: []const u8) !void {
-            if (fingerprint.len == 0) return Error.InvalidRData;
-            const rdlen = 2 + fingerprint.len;
-            if (rdlen > 0xFFFF) return Error.MessageTooLong;
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.SSHFP));
-            try self.writeU16(1);
-            try self.writeU32(ttl);
-            try self.writeU16(@intCast(rdlen));
-            try self.writeU8(algorithm);
-            try self.writeU8(fp_type);
-            try self.ensureCapacity(fingerprint.len);
-            @memcpy(self.buf[self.pos..][0..fingerprint.len], fingerprint);
-            self.pos += fingerprint.len;
-            self.countRecord();
-        }
-
-        /// 写入 TLSA 记录（RFC 6698 §2.1）：cert_data 不可为空。
-        pub fn addTLSARecord(self: *Builder, name: []const u8, ttl: u32, usage: u8, selector: u8, matching_type: u8, cert_data: []const u8) !void {
-            if (cert_data.len == 0) return Error.InvalidRData;
-            const rdlen = 3 + cert_data.len;
-            if (rdlen > 0xFFFF) return Error.MessageTooLong;
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.TLSA));
-            try self.writeU16(1);
-            try self.writeU32(ttl);
-            try self.writeU16(@intCast(rdlen));
-            try self.writeU8(usage);
-            try self.writeU8(selector);
-            try self.writeU8(matching_type);
-            try self.ensureCapacity(cert_data.len);
-            @memcpy(self.buf[self.pos..][0..cert_data.len], cert_data);
-            self.pos += cert_data.len;
-            self.countRecord();
-        }
-
-        /// 写入 CDS 记录（RFC 7344 §3.1，线格式与 DS 相同）。
-        pub fn addCDSRecord(self: *Builder, name: []const u8, ttl: u32, key_tag: u16, algorithm: u8, digest_type: u8, digest: []const u8) !void {
-            return self.addDsLike(.CDS, name, ttl, key_tag, algorithm, digest_type, digest);
-        }
-
-        /// 写入 CDNSKEY 记录（RFC 7344 §3.2，线格式与 DNSKEY 相同）。
-        pub fn addCDNSKEYRecord(self: *Builder, name: []const u8, ttl: u32, flags: u16, protocol: u8, algorithm: u8, public_key: []const u8) !void {
-            return self.addDnskeyLike(.CDNSKEY, name, ttl, flags, protocol, algorithm, public_key);
-        }
-
-        /// 写入 CAA 记录（RFC 8659）。tag 须为 1..255 字节的 ASCII 字母数字，value 原样写入。
-        pub fn addCAARecord(self: *Builder, name: []const u8, ttl: u32, flags: u8, tag: []const u8, value: []const u8) !void {
-            if (tag.len == 0 or tag.len > 255) return Error.InvalidRData;
-            for (tag) |c| {
-                if (!std.ascii.isAlphanumeric(c)) return Error.InvalidRData;
-            }
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.CAA));
-            try self.writeU16(1); // Class IN
-            try self.writeU32(ttl);
-            const rdlen = 2 + tag.len + value.len;
-            if (rdlen > 0xFFFF) return Error.MessageTooLong;
-            try self.writeU16(@intCast(rdlen));
-            try self.writeU8(flags);
-            try self.writeU8(@intCast(tag.len));
-            try self.ensureCapacity(tag.len + value.len);
-            @memcpy(self.buf[self.pos..][0..tag.len], tag);
-            self.pos += tag.len;
-            @memcpy(self.buf[self.pos..][0..value.len], value);
-            self.pos += value.len;
-            self.countRecord();
-        }
-
-        /// 写入 SVCB 记录（RFC 9460）。target 不压缩；AliasMode（priority == 0）允许根目标 "."（RFC 9460 §2.5.1）且拒绝非空 params，ServiceMode 校验 SvcParams。
-        pub fn addSVCBRecord(self: *Builder, name: []const u8, ttl: u32, priority: u16, target: []const u8, params: []const u8) !void {
-            return self.addSvcbLike(Type.SVCB, name, ttl, priority, target, params);
-        }
-
-        /// 写入 HTTPS 记录（RFC 9460，与 SVCB 同格式）。target 不压缩；AliasMode（priority == 0）允许根目标 "."（RFC 9460 §2.5.1）且拒绝非空 params，ServiceMode 校验 SvcParams。
-        pub fn addHTTPSRecord(self: *Builder, name: []const u8, ttl: u32, priority: u16, target: []const u8, params: []const u8) !void {
-            return self.addSvcbLike(Type.HTTPS, name, ttl, priority, target, params);
-        }
-
-        fn addSvcbLike(self: *Builder, rtype: Type, name: []const u8, ttl: u32, priority: u16, target: []const u8, params: []const u8) !void {
-            if (priority == 0) {
-                // RFC 9460 §2.4.2 / §2.5.1: AliasMode 允许根目标 "."（表示服务不可用/不存在），但不得携带非空 SvcParams。
-                if (params.len != 0) return Error.InvalidRData;
-            } else {
-                try validateSvcParams(params); // RFC 9460 §2.2 / §7: key 严格递增去重、TLV 平铺且知名值格式合法
-            }
-            if (params.len > 0xFFFF) return Error.MessageTooLong;
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(rtype));
-            try self.writeU16(1); // Class IN
-            try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0); // 占位 RDLength
-            try self.writeU16(priority);
-            try self.writeNameRaw(target); // RFC 9460 §2.2: TargetName 不得压缩
-            const rdlen = (self.pos - rdlen_pos - 2) + params.len;
-            if (rdlen > 0xFFFF) return Error.MessageTooLong;
-            try self.ensureCapacity(params.len);
-            @memcpy(self.buf[self.pos..][0..params.len], params);
-            self.pos += params.len;
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], @intCast(rdlen), .big);
-            self.countRecord();
-        }
-
-        /// 写入 NSEC/NSEC3 类型位图（RFC 4034 §4.1.2）。types 须为严格升序去重——
-        /// 否则窗口分组与位图长度推算失效，会越界写并发出损坏位图，故先校验并返回 InvalidRData。
-        fn writeTypeBitmap(self: *Builder, types: []const u16) !void {
-            if (types.len > 1) {
-                for (types[1..], types[0 .. types.len - 1]) |cur, prev| {
-                    if (cur <= prev) return Error.InvalidRData;
-                }
-            }
-            var i: usize = 0;
-            while (i < types.len) {
-                const window: u8 = @intCast(types[i] >> 8);
-                var j = i;
-                var max_off: usize = 0;
-                while (j < types.len and types[j] >> 8 == window) : (j += 1) {
-                    max_off = types[j] & 0xFF; // 升序 -> 窗口内末项即最大
-                }
-                const blen = max_off / 8 + 1;
-                try self.ensureCapacity(2 + blen);
-                self.buf[self.pos] = window;
-                self.buf[self.pos + 1] = @intCast(blen);
-                const bstart = self.pos + 2;
-                @memset(self.buf[bstart..][0..blen], 0);
-                var k = i;
-                while (k < j) : (k += 1) {
-                    const off = types[k] & 0xFF;
-                    self.buf[bstart + off / 8] |= @as(u8, 0x80) >> @intCast(off % 8);
-                }
-                self.pos += 2 + blen;
-                i = j;
-            }
-        }
-
-        /// 写入 DNSKEY 记录（RFC 4034；protocol 必须为 3）。
-        pub fn addDNSKEYRecord(self: *Builder, name: []const u8, ttl: u32, flags: u16, protocol: u8, algorithm: u8, public_key: []const u8) !void {
-            return self.addDnskeyLike(.DNSKEY, name, ttl, flags, protocol, algorithm, public_key);
-        }
-
-        fn addDnskeyLike(self: *Builder, rtype: Type, name: []const u8, ttl: u32, flags: u16, protocol: u8, algorithm: u8, public_key: []const u8) !void {
-            // RFC 4034 §2.1.2 / RFC 7344 §3.2: DNSKEY/CDNSKEY 的 Protocol 字段必须为 3。
-            if (protocol != 3) return Error.InvalidRData;
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(rtype));
-            try self.writeU16(1);
-            try self.writeU32(ttl);
-            const rdlen = 4 + public_key.len;
-            if (rdlen > 0xFFFF) return Error.MessageTooLong;
-            try self.writeU16(@intCast(rdlen));
-            try self.writeU16(flags);
-            try self.writeU8(protocol);
-            try self.writeU8(algorithm);
-            try self.ensureCapacity(public_key.len);
-            @memcpy(self.buf[self.pos..][0..public_key.len], public_key);
-            self.pos += public_key.len;
-            self.countRecord();
-        }
-
-        /// 写入 DS 记录（RFC 4034）。digest 不可为空。
-        pub fn addDSRecord(self: *Builder, name: []const u8, ttl: u32, key_tag: u16, algorithm: u8, digest_type: u8, digest: []const u8) !void {
-            return self.addDsLike(.DS, name, ttl, key_tag, algorithm, digest_type, digest);
-        }
-
-        fn addDsLike(self: *Builder, rtype: Type, name: []const u8, ttl: u32, key_tag: u16, algorithm: u8, digest_type: u8, digest: []const u8) !void {
-            if (digest.len == 0) return Error.InvalidRData;
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(rtype));
-            try self.writeU16(1);
-            try self.writeU32(ttl);
-            const rdlen = 4 + digest.len;
-            if (rdlen > 0xFFFF) return Error.MessageTooLong;
-            try self.writeU16(@intCast(rdlen));
-            try self.writeU16(key_tag);
-            try self.writeU8(algorithm);
-            try self.writeU8(digest_type);
-            try self.ensureCapacity(digest.len);
-            @memcpy(self.buf[self.pos..][0..digest.len], digest);
-            self.pos += digest.len;
-            self.countRecord();
-        }
-
-        pub const Rrsig = struct {
-            type_covered: u16,
-            algorithm: u8,
-            labels: u8,
-            original_ttl: u32,
-            expiration: u32,
-            inception: u32,
-            key_tag: u16,
-            signer: []const u8,
-            signature: []const u8,
-        };
-
-        /// 写入 RRSIG 记录（RFC 4034）。signer name 不压缩；labels ≤ 127 且 signature 非空。
-        pub fn addRRSIGRecord(self: *Builder, name: []const u8, ttl: u32, sig: Rrsig) !void {
-            if (sig.labels > 127 or sig.signature.len == 0) return Error.InvalidRData;
-            if (sig.signature.len > 0xFFFF) return Error.MessageTooLong;
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.RRSIG));
-            try self.writeU16(1);
-            try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0);
-            try self.writeU16(sig.type_covered);
-            try self.writeU8(sig.algorithm);
-            try self.writeU8(sig.labels);
-            try self.writeU32(sig.original_ttl);
-            try self.writeU32(sig.expiration);
-            try self.writeU32(sig.inception);
-            try self.writeU16(sig.key_tag);
-            try self.writeNameRaw(sig.signer); // RFC 4034 §3.1.7: 不得压缩
-            const rdlen = (self.pos - rdlen_pos - 2) + sig.signature.len;
-            if (rdlen > 0xFFFF) return Error.MessageTooLong;
-            try self.ensureCapacity(sig.signature.len);
-            @memcpy(self.buf[self.pos..][0..sig.signature.len], sig.signature);
-            self.pos += sig.signature.len;
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], @intCast(rdlen), .big);
-            self.countRecord();
-        }
-
-        /// 写入 NSEC 记录（RFC 4034）。next_domain 不压缩；types 非空且须升序去重。
-        pub fn addNSECRecord(self: *Builder, name: []const u8, ttl: u32, next_domain: []const u8, types: []const u16) !void {
-            if (types.len == 0) return Error.InvalidRData;
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.NSEC));
-            try self.writeU16(1);
-            try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0);
-            try self.writeNameRaw(next_domain); // RFC 4034 §4.1.1: 不压缩
-            try self.writeTypeBitmap(types);
-            if (self.pos - rdlen_pos - 2 > 0xFFFF) return Error.MessageTooLong;
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], @intCast(self.pos - rdlen_pos - 2), .big);
-            self.countRecord();
-        }
-
-        /// 写入 NSEC3PARAM 记录（RFC 5155）。salt 须 ≤255 字节。
-        pub fn addNSEC3PARAMRecord(self: *Builder, name: []const u8, ttl: u32, hash_algorithm: u8, flags: u8, iterations: u16, salt: []const u8) !void {
-            if (salt.len > 255) return Error.InvalidRData;
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.NSEC3PARAM));
-            try self.writeU16(1);
-            try self.writeU32(ttl);
-            try self.writeU16(@intCast(5 + salt.len));
-            try self.writeU8(hash_algorithm);
-            try self.writeU8(flags);
-            try self.writeU16(iterations);
-            try self.writeU8(@intCast(salt.len));
-            try self.ensureCapacity(salt.len);
-            @memcpy(self.buf[self.pos..][0..salt.len], salt);
-            self.pos += salt.len;
-            self.countRecord();
-        }
-
-        pub const Nsec3 = struct {
-            hash_algorithm: u8,
-            flags: u8,
-            iterations: u16,
-            salt: []const u8,
-            next_hashed_owner: []const u8,
-            types: []const u16, // 升序去重
-        };
-
-        /// 写入 NSEC3 记录（RFC 5155）。salt ≤255 字节，next_hashed_owner 须 1..255 字节；types 须升序。
-        pub fn addNSEC3Record(self: *Builder, name: []const u8, ttl: u32, n3: Nsec3) !void {
-            if (n3.salt.len > 255 or n3.next_hashed_owner.len == 0 or n3.next_hashed_owner.len > 255) return Error.InvalidRData;
-            // RFC 5155: SHA-1（算法 1）哈希固定 20 字节——与解析端一致，避免构造出解析器会拒的记录。
-            if (n3.hash_algorithm == 1 and n3.next_hashed_owner.len != 20) return Error.InvalidRData;
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.beginDataRecord();
-            try self.writeName(name);
-            try self.writeU16(@backingInt(Type.NSEC3));
-            try self.writeU16(1);
-            try self.writeU32(ttl);
-            const rdlen_pos = self.pos;
-            try self.writeU16(0);
-            try self.writeU8(n3.hash_algorithm);
-            try self.writeU8(n3.flags);
-            try self.writeU16(n3.iterations);
-            try self.writeU8(@intCast(n3.salt.len));
-            try self.ensureCapacity(n3.salt.len);
-            @memcpy(self.buf[self.pos..][0..n3.salt.len], n3.salt);
-            self.pos += n3.salt.len;
-            try self.writeU8(@intCast(n3.next_hashed_owner.len));
-            try self.ensureCapacity(n3.next_hashed_owner.len);
-            @memcpy(self.buf[self.pos..][0..n3.next_hashed_owner.len], n3.next_hashed_owner);
-            self.pos += n3.next_hashed_owner.len;
-            try self.writeTypeBitmap(n3.types);
-            if (self.pos - rdlen_pos - 2 > 0xFFFF) return Error.MessageTooLong;
-            mem.writeInt(u16, self.buf[rdlen_pos..][0..2], @intCast(self.pos - rdlen_pos - 2), .big);
-            self.countRecord();
-        }
-
-        /// 写入 Question（必须先于所有 RR 及非 question 分区设置）
-        pub fn addQuestion(self: *Builder, qname: []const u8, qtype: Type, qclass: u16) !void {
-            if (self.tsig_added or self.section != .question or self.an != 0 or self.ns != 0 or self.ar != 0) {
-                return Error.InvalidRecordOrder;
-            }
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-            try self.writeName(qname);
-            try self.writeU16(@backingInt(qtype));
-            try self.writeU16(qclass);
-            self.qd += 1;
-        }
-
-        /// 从已解析请求报文 `msg_buf` 中直接回显一条 `Question`（支持压缩或未压缩 QNAME，免去格式化为点分转义字符串再重解码）。
-        /// 写出的 QNAME 同样登记供后续回答记录压缩复用。
-        pub fn addQuestionFrom(self: *Builder, msg_buf: []const u8, q: Question) Error!void {
-            if (self.tsig_added or self.section != .question or self.an != 0 or self.ns != 0 or self.ar != 0) {
-                return Error.InvalidRecordOrder;
-            }
-            const snap = self.snapshot();
-            errdefer self.restore(snap);
-
-            var wire: [MAX_NAME_LENGTH]u8 = undefined;
-            var offsets: [128]u8 = undefined;
-            var cur = NameCursor.initInMessage(msg_buf, q.name_pos);
-            var wpos: usize = 0;
-            var n_labels: usize = 0;
-            while (try cur.next()) |lbl| {
-                offsets[n_labels] = @intCast(wpos);
-                n_labels += 1;
-                wire[wpos] = @intCast(lbl.len);
-                @memcpy(wire[wpos + 1 ..][0..lbl.len], lbl);
-                wpos += 1 + lbl.len;
-            }
-            if (cur.wire_end != q.qname_end_pos) return Error.InvalidOffset;
-            wire[wpos] = 0;
-            try self.writeDecodedWire(&wire, &offsets, .{ .wire_len = wpos + 1, .n_labels = n_labels }, true);
-            try self.writeU16(@backingInt(q.qtype));
-            try self.writeU16(q.qclass);
-            self.qd += 1;
-        }
-
-        /// 预留 EDNS(0) OPT 尾部空间并立即将 OPT 冻结编码至缓冲区尾部，在 finish/finishTcp（或显式 `flushEdns` / 追加 `TSIG` 前）移入附加区（RFC 6891 §6.1.1 / §7）。
-        /// - 不改变当前分区：可在写 Question/Answer/Authority 前后任意时刻调用，不会导致后续回答误入附加区；
-        /// - 生命周期安全：`edns` 引用的外部切片在 `setEdns` 返回时即已完成校验与冻结，后续即使覆写原请求缓冲也不会导致收尾崩溃或内容被篡改；
-        /// - 截断安全：当回答区写满返回 `error.BufferTooSmall` 并置 `TC=1` 时，已预留的 OPT 空间不受侵占，
-        ///   收尾时仍能按 RFC 6891 §7 在截断响应中完整发出 OPT 记录。
-        pub fn setEdns(self: *Builder, edns: Edns) !void {
-            if (self.tsig_added) return Error.InvalidRecordOrder;
-            if (self.opt_added) return Error.MultipleOptRecords;
-            const opt_len = try edns.wireLen();
-            try self.ensureCapacity(opt_len);
-            try encodeOptRecord(self.buf[self.buf.len - opt_len .. self.buf.len], edns);
-            self.opt_added = true;
-            self.reserved_bytes = @intCast(opt_len);
-        }
-
-        /// 更新由 `setEdns` 预留但尚未落盘的 EDNS 参数（如查询后回填 ECS scope_prefix 或 BADCOOKIE）。
-        pub fn updateEdns(self: *Builder, edns: Edns) !void {
-            if (self.reserved_bytes == 0) return Error.InvalidRecordOrder;
-            const opt_len = try edns.wireLen();
-            if (opt_len > self.buf.len -| self.pos) return Error.BufferTooSmall;
-            try encodeOptRecord(self.buf[self.buf.len - opt_len .. self.buf.len], edns);
-            self.reserved_bytes = @intCast(opt_len);
-        }
-
-        /// 将 `setEdns` 预留的 OPT 记录立即落盘至附加区（例如在计算 RFC 8945 TSIG 摘要并追加尾置 TSIG 记录之前调用）。
-        /// 若调用前尚未显式 `setSection(.additional)`，将与 `addOptRecord` 一样开启隐式附加区保护锁。
-        pub fn flushEdns(self: *Builder) void {
-            if (self.reserved_bytes != 0) {
-                const opt_len: usize = self.reserved_bytes;
-                const explicit_additional = (self.section == .additional) and !self.implicit_opt_section;
-                self.reserved_bytes = 0;
-                self.section = .additional;
-                self.implicit_opt_section = !explicit_additional;
-                const tail_start = self.buf.len - opt_len;
-                if (self.pos != tail_start) {
-                    mem.copyForwards(u8, self.buf[self.pos..][0..opt_len], self.buf[tail_start..self.buf.len]);
-                }
-                self.pos += opt_len;
-                self.ar += 1;
-            }
-        }
-
-        fn encodeOptRecord(dest: []u8, edns: Edns) Error!void {
-            if (dest.len < 11 or dest.len - 11 > 0xFFFF) return Error.InvalidRData;
-            dest[0] = 0; // OPT 的 owner name 必须为单字节根
-            mem.writeInt(u16, dest[1..3], @backingInt(Type.OPT), .big);
-            mem.writeInt(u16, dest[3..5], edns.udp_payload_size, .big);
-            const flags: u32 = (if (edns.dnssec_ok) @as(u32, 0x8000) else 0) | @as(u32, edns.z_flags);
-            const ttl = (@as(u32, edns.extended_rcode) << 24) |
-                (@as(u32, edns.version) << 16) | flags;
-            mem.writeInt(u32, dest[5..9], ttl, .big);
-            const rdlen: u16 = @intCast(dest.len - 11);
-            mem.writeInt(u16, dest[9..11], rdlen, .big);
-
-            var pos: usize = 11;
-            if (edns.ecs) |ecs| {
-                const addr_len = (@as(usize, ecs.source_prefix) + 7) / 8;
-                if (ecs.address.len < addr_len or pos + 8 + addr_len > dest.len) return Error.MalformedECS;
-                mem.writeInt(u16, dest[pos..][0..2], @backingInt(OptionCode.ECS), .big);
-                mem.writeInt(u16, dest[pos + 2 ..][0..2], @intCast(4 + addr_len), .big);
-                mem.writeInt(u16, dest[pos + 4 ..][0..2], ecs.family, .big);
-                dest[pos + 6] = ecs.source_prefix;
-                dest[pos + 7] = ecs.scope_prefix;
-                pos += 8;
-                @memcpy(dest[pos..][0..addr_len], ecs.address[0..addr_len]);
-                if (addr_len > 0) {
-                    const rem: u3 = @intCast(ecs.source_prefix % 8);
-                    if (rem != 0) dest[pos + addr_len - 1] &= @as(u8, 0xFF) << @intCast(8 - @as(u4, rem));
-                }
-                pos += addr_len;
-            }
-            if (edns.cookie) |cookie| {
-                const opt_len = 8 + cookie.server.len;
-                if (pos + 4 + opt_len > dest.len) return Error.MalformedCookie;
-                mem.writeInt(u16, dest[pos..][0..2], @backingInt(OptionCode.COOKIE), .big);
-                mem.writeInt(u16, dest[pos + 2 ..][0..2], @intCast(opt_len), .big);
-                pos += 4;
-                @memcpy(dest[pos..][0..8], &cookie.client);
-                pos += 8;
-                @memcpy(dest[pos..][0..cookie.server.len], cookie.server);
-                pos += cookie.server.len;
-            }
-            if (edns.preserve_raw_options and edns.options_raw.len > 0) {
-                var it = edns.optionsIterator();
-                while (try it.next()) |opt| {
-                    if (opt.code == .ECS or opt.code == .COOKIE) continue;
-                    if (pos + 4 + opt.data.len > dest.len) return Error.InvalidRData;
-                    mem.writeInt(u16, dest[pos..][0..2], @backingInt(opt.code), .big);
-                    mem.writeInt(u16, dest[pos + 2 ..][0..2], @intCast(opt.data.len), .big);
-                    pos += 4;
-                    @memcpy(dest[pos..][0..opt.data.len], opt.data);
-                    pos += opt.data.len;
-                }
-            }
-            if (edns.extra_options.len > 0) {
-                if (pos + edns.extra_options.len > dest.len) return Error.InvalidRData;
-                @memcpy(dest[pos..][0..edns.extra_options.len], edns.extra_options);
-                pos += edns.extra_options.len;
-            }
-            if (pos != dest.len) return Error.InvalidRData;
-        }
-
-        fn flushReservedEdns(self: *Builder) bool {
-            if (self.reserved_bytes != 0) {
-                const opt_len: usize = self.reserved_bytes;
-                self.reserved_bytes = 0;
-                self.section = .additional;
+            fn resetFramed(self: *Self, dest: []u8, prefix_len: u8) Error!void {
+                if (dest.len < @as(usize, prefix_len) + 12) return Error.BufferTooSmall;
+                const avail = @min(dest.len - prefix_len, 0xFFFF);
+                self.buf = dest[prefix_len .. prefix_len + avail];
+                self.dest = dest;
+                self.pos = 12;
+                self.prefix_len = prefix_len;
+                self.compression_count = 0;
+                self.section = .question;
+                self.opt_added = false;
                 self.implicit_opt_section = false;
-                const tail_start = self.buf.len - opt_len;
-                if (self.pos != tail_start) {
-                    mem.copyForwards(u8, self.buf[self.pos..][0..opt_len], self.buf[tail_start..self.buf.len]);
+                self.tsig_added = false;
+                self.first_wire_clean = false;
+                self.last_wire_clean = false;
+                self.first_unindexed_pos = 0;
+                self.last_wire_pos = 0;
+                self.reserved_bytes = 0;
+                self.qd = 0;
+                self.an = 0;
+                self.ns = 0;
+                self.ar = 0;
+            }
+
+            const Snapshot = struct {
+                pos: usize,
+                first_unindexed_pos: u16,
+                last_wire_pos: u16,
+                compression_count: u8,
+                section: Section,
+                opt_added: bool,
+                implicit_opt_section: bool,
+                tsig_added: bool,
+                first_wire_clean: bool,
+                last_wire_clean: bool,
+            };
+
+            inline fn snapshot(self: *const Self) Snapshot {
+                return .{
+                    .pos = self.pos,
+                    .first_unindexed_pos = self.first_unindexed_pos,
+                    .last_wire_pos = self.last_wire_pos,
+                    .compression_count = self.compression_count,
+                    .section = self.section,
+                    .opt_added = self.opt_added,
+                    .implicit_opt_section = self.implicit_opt_section,
+                    .tsig_added = self.tsig_added,
+                    .first_wire_clean = self.first_wire_clean,
+                    .last_wire_clean = self.last_wire_clean,
+                };
+            }
+
+            fn restore(self: *Self, s: Snapshot) void {
+                if (max_compression > BUCKET_THRESHOLD and self.compression_count > BUCKET_THRESHOLD) {
+                    while (self.compression_count > s.compression_count and self.compression_count > BUCKET_THRESHOLD) {
+                        self.compression_count -= 1;
+                        const entry = self.compression_table[self.compression_count];
+                        self.compression_buckets[entry.bucket] = entry.prev;
+                    }
                 }
+                self.compression_count = s.compression_count;
+                self.first_unindexed_pos = s.first_unindexed_pos;
+                self.last_wire_pos = s.last_wire_pos;
+                self.first_wire_clean = s.first_wire_clean;
+                self.last_wire_clean = s.last_wire_clean;
+                self.pos = s.pos;
+                self.section = s.section;
+                self.opt_added = s.opt_added;
+                self.implicit_opt_section = s.implicit_opt_section;
+                self.tsig_added = s.tsig_added;
+            }
+
+            pub fn setSection(self: *Self, s: Section) !void {
+                if (@backingInt(s) < @backingInt(self.section)) return Error.InvalidRecordOrder;
+                self.section = s;
+                if (s == .additional) self.implicit_opt_section = false;
+            }
+
+            fn beginDataRecord(self: *Self) Error!void {
+                if (self.tsig_added or self.implicit_opt_section) return Error.InvalidRecordOrder;
+                if (self.section == .question) self.section = .answer;
+            }
+
+            // 纯 64 位字宽混合哈希：与 Wyhash 同速且不使用 u128 乘法（避免 eBPF 后端报 __multi3 错误）。
+            inline fn hashWireSuffix(suffix_wire: []const u8) u32 {
+                const K: u64 = 0x517cc1b727220a95;
+                var h: u64 = suffix_wire.len;
+                var i: usize = 0;
+                while (i + 8 <= suffix_wire.len) : (i += 8) {
+                    const w = mem.readInt(u64, suffix_wire[i..][0..8], .little);
+                    h = (std.math.rotl(u64, h, 5) ^ w) *% K;
+                }
+                if (i + 4 <= suffix_wire.len) {
+                    const w: u64 = mem.readInt(u32, suffix_wire[i..][0..4], .little);
+                    h = (std.math.rotl(u64, h, 5) ^ w) *% K;
+                    i += 4;
+                }
+                while (i < suffix_wire.len) : (i += 1) {
+                    h = (std.math.rotl(u64, h, 5) ^ suffix_wire[i]) *% K;
+                }
+                return @truncate(h ^ (h >> 32));
+            }
+
+            fn nameMatchesWireAt(self: *const Self, pos: u16, suffix_wire: []const u8) bool {
+                var read: usize = pos;
+                var exp: usize = 0;
+                for (0..256) |_| {
+                    if (read >= self.pos) return false;
+                    const len = self.buf[read];
+                    if (len == 0) return exp == suffix_wire.len;
+                    if (len & 0xC0 == 0xC0) {
+                        if (read + 2 > self.pos) return false;
+                        const target = (@as(usize, len & 0x3F) << 8) | self.buf[read + 1];
+                        if (target >= read) return false;
+                        read = target;
+                        continue;
+                    }
+                    if (len > 63 or read + 1 + len > self.pos) return false;
+                    const seg_len = 1 + @as(usize, len);
+                    if (exp + seg_len > suffix_wire.len) return false;
+                    if (!mem.eql(u8, self.buf[read .. read + seg_len], suffix_wire[exp .. exp + seg_len])) return false;
+                    exp += seg_len;
+                    read += seg_len;
+                }
+                return false;
+            }
+
+            // 仅在目标线格式名已知不含 '.' 与 '\\' 时调用：mem.eql 命中即同时证明输入无转义且大小写精确一致。
+            inline fn matchesCleanWireAt(self: *const Self, wire_pos: u16, name: []const u8) bool {
+                const s = if (name.len > 1 and name[name.len - 1] == '.') name[0 .. name.len - 1] else name;
+                if (s.len == 0) return false;
+                var r: usize = wire_pos;
+                var n: usize = 0;
+                var first = true;
+                for (0..256) |_| {
+                    if (r >= self.pos) return false;
+                    const len: usize = self.buf[r];
+                    if (len == 0) return !first and n == s.len;
+                    if (len & 0xC0 == 0xC0) {
+                        if (r + 2 > self.pos) return false;
+                        const target = (@as(usize, len & 0x3F) << 8) | self.buf[r + 1];
+                        if (target >= r) return false;
+                        r = target;
+                        continue;
+                    }
+                    if (len > 63 or r + 1 + len > self.pos) return false;
+                    if (!first) {
+                        if (n >= s.len or s[n] != '.') return false;
+                        n += 1;
+                    }
+                    first = false;
+                    if (n + len > s.len) return false;
+                    if (!mem.eql(u8, self.buf[r + 1 .. r + 1 + len], s[n .. n + len])) return false;
+                    r += 1 + len;
+                    n += len;
+                }
+                return false;
+            }
+
+            fn countRecord(self: *Self) void {
+                switch (self.section) {
+                    .question => self.qd += 1,
+                    .answer => self.an += 1,
+                    .authority => self.ns += 1,
+                    .additional => self.ar += 1,
+                }
+            }
+
+            inline fn ensureCapacity(self: *Self, need: usize) !void {
+                const limit = self.buf.len -| self.reserved_bytes;
+                if (need > limit -| self.pos) return Error.BufferTooSmall;
+            }
+
+            fn validateOptRdata(rdata: []const u8) Error!void {
+                _ = try validateOptOptionsForEncode(rdata);
+            }
+
+            /// 写入 A 记录
+            pub fn addARecord(self: *Self, name: []const u8, ttl: u32, ip: [4]u8) !void {
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.ensureCapacity(14);
+                const p = self.pos;
+                mem.writeInt(u16, self.buf[p..][0..2], @backingInt(Type.A), .big);
+                mem.writeInt(u16, self.buf[p + 2 ..][0..2], 1, .big);
+                mem.writeInt(u32, self.buf[p + 4 ..][0..4], ttl, .big);
+                mem.writeInt(u16, self.buf[p + 8 ..][0..2], 4, .big);
+                @memcpy(self.buf[p + 10 ..][0..4], &ip);
+                self.pos = p + 14;
+                self.countRecord();
+            }
+
+            /// 写入 AAAA 记录
+            pub fn addAAAARecord(self: *Self, name: []const u8, ttl: u32, ip: [16]u8) !void {
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.ensureCapacity(26);
+                const p = self.pos;
+                mem.writeInt(u16, self.buf[p..][0..2], @backingInt(Type.AAAA), .big);
+                mem.writeInt(u16, self.buf[p + 2 ..][0..2], 1, .big);
+                mem.writeInt(u32, self.buf[p + 4 ..][0..4], ttl, .big);
+                mem.writeInt(u16, self.buf[p + 8 ..][0..2], 16, .big);
+                @memcpy(self.buf[p + 10 ..][0..16], &ip);
+                self.pos = p + 26;
+                self.countRecord();
+            }
+
+            /// 写入 CNAME 记录
+            pub fn addCNAMERecord(self: *Self, name: []const u8, ttl: u32, cname: []const u8) !void {
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.CNAME));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen_pos = self.pos;
+                try self.writeU16(0);
+                try self.writeName(cname);
+                const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
+                mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
+                self.countRecord();
+            }
+
+            /// 写入 MX 记录
+            pub fn addMXRecord(self: *Self, name: []const u8, ttl: u32, preference: u16, exchange: []const u8) !void {
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.MX));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen_pos = self.pos;
+                try self.writeU16(0);
+                try self.writeU16(preference);
+                try self.writeName(exchange);
+                const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
+                mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
+                self.countRecord();
+            }
+
+            /// 写入 NS 记录
+            pub fn addNSRecord(self: *Self, name: []const u8, ttl: u32, nsdname: []const u8) !void {
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.NS));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen_pos = self.pos;
+                try self.writeU16(0);
+                try self.writeName(nsdname);
+                const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
+                mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
+                self.countRecord();
+            }
+
+            /// 写入 PTR 记录
+            pub fn addPTRRecord(self: *Self, name: []const u8, ttl: u32, ptrdname: []const u8) !void {
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.PTR));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen_pos = self.pos;
+                try self.writeU16(0);
+                try self.writeName(ptrdname);
+                const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
+                mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
+                self.countRecord();
+            }
+
+            fn writeCharString(self: *Self, s: []const u8) !void {
+                if (s.len > 255) return Error.InvalidRData;
+                try self.ensureCapacity(1 + s.len);
+                self.buf[self.pos] = @intCast(s.len);
+                @memcpy(self.buf[self.pos + 1 ..][0..s.len], s);
+                self.pos += 1 + s.len;
+            }
+
+            /// 写入 TXT 记录（RFC 1035 §3.3.14）。
+            pub fn addTXTRecord(self: *Self, name: []const u8, ttl: u32, txt: []const u8) !void {
+                if (txt.len > 0xFFFF) return Error.MessageTooLong;
+                const rdlen: usize = if (txt.len == 0) 1 else txt.len + (txt.len + 254) / 255;
+                if (rdlen > 0xFFFF) return Error.MessageTooLong;
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.TXT));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                try self.writeU16(@intCast(rdlen));
+                if (txt.len == 0) {
+                    try self.writeCharString("");
+                } else {
+                    var remaining = txt;
+                    while (remaining.len > 0) {
+                        const chunk = @min(remaining.len, 255);
+                        try self.writeCharString(remaining[0..chunk]);
+                        remaining = remaining[chunk..];
+                    }
+                }
+                self.countRecord();
+            }
+
+            /// 写入 TXT 记录，strings 为显式的多个 character-string，每段须 ≤255 字节。
+            pub fn addTXTRecordStrings(self: *Self, name: []const u8, ttl: u32, strings: []const []const u8) !void {
+                var rdlen: usize = 0;
+                if (strings.len == 0) {
+                    rdlen = 1;
+                } else {
+                    for (strings) |s| {
+                        if (s.len > 255) return Error.InvalidRData;
+                        rdlen += 1 + s.len;
+                        if (rdlen > 0xFFFF) return Error.MessageTooLong;
+                    }
+                }
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.TXT));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                try self.writeU16(@intCast(rdlen));
+                if (strings.len == 0) {
+                    try self.writeCharString("");
+                } else {
+                    for (strings) |s| try self.writeCharString(s);
+                }
+                self.countRecord();
+            }
+
+            /// 写入 SOA 记录
+            pub fn addSOARecord(
+                self: *Self,
+                name: []const u8,
+                ttl: u32,
+                mname: []const u8,
+                rname: []const u8,
+                serial: u32,
+                refresh: u32,
+                retry: u32,
+                expire: u32,
+                minimum: u32,
+            ) !void {
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.SOA));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen_pos = self.pos;
+                try self.writeU16(0);
+                try self.writeName(mname);
+                try self.writeName(rname);
+                try self.writeU32(serial);
+                try self.writeU32(refresh);
+                try self.writeU32(retry);
+                try self.writeU32(expire);
+                try self.writeU32(minimum);
+                const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
+                mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
+                self.countRecord();
+            }
+
+            /// 写入 SRV 记录
+            pub fn addSRVRecord(
+                self: *Self,
+                name: []const u8,
+                ttl: u32,
+                priority: u16,
+                weight: u16,
+                port: u16,
+                target: []const u8,
+            ) !void {
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.SRV));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen_pos = self.pos;
+                try self.writeU16(0);
+                try self.writeU16(priority);
+                try self.writeU16(weight);
+                try self.writeU16(port);
+                try self.writeNameRaw(target); // RFC 2782: SRV target 不得压缩
+                const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
+                mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
+                self.countRecord();
+            }
+
+            /// 通用记录写入（RFC 3597）：type/class 为原始 u16，RDATA 原样写入。
+            pub fn addRecordRaw(self: *Self, name: []const u8, rtype: u16, class: u16, ttl: u32, rdata: []const u8) !void {
+                if (rdata.len > 0xFFFF) return Error.MessageTooLong;
+                if (self.tsig_added) return Error.InvalidRecordOrder;
+                const saved_res_bytes = self.reserved_bytes;
+                const saved_ar = self.ar;
+                const snap = self.snapshot();
+                errdefer {
+                    if (saved_res_bytes != 0 and self.reserved_bytes == 0) {
+                        const opt_len: usize = saved_res_bytes;
+                        mem.copyBackwards(
+                            u8,
+                            self.buf[self.buf.len - opt_len .. self.buf.len],
+                            self.buf[snap.pos..][0..opt_len],
+                        );
+                    }
+                    self.restore(snap);
+                    self.reserved_bytes = saved_res_bytes;
+                    self.ar = saved_ar;
+                }
+                if (rtype == @backingInt(Type.OPT)) {
+                    if (self.opt_added) return Error.MultipleOptRecords;
+                    if (self.section != .additional or self.implicit_opt_section) return Error.InvalidRecordOrder;
+                    if (name.len != 0 and !mem.eql(u8, name, ".")) return Error.MalformedName;
+                    try validateOptRdata(rdata);
+                    self.opt_added = true;
+                } else if (rtype == @backingInt(Type.TSIG)) {
+                    if (self.section != .additional or self.implicit_opt_section) return Error.InvalidRecordOrder;
+                    self.flushEdns();
+                } else {
+                    try self.beginDataRecord();
+                }
+                try self.writeName(name);
+                try self.writeU16(rtype);
+                try self.writeU16(class);
+                try self.writeU32(ttl);
+                try self.writeU16(@intCast(rdata.len));
+                try self.ensureCapacity(rdata.len);
+                @memcpy(self.buf[self.pos..][0..rdata.len], rdata);
+                self.pos += rdata.len;
+                if (rtype == @backingInt(Type.TSIG)) self.tsig_added = true;
+                self.countRecord();
+            }
+
+            /// 写入 DNAME 记录（RFC 6672 §2.1）：target 不得压缩，后缀可供后续记录复用。
+            pub fn addDNAMERecord(self: *Self, name: []const u8, ttl: u32, target: []const u8) !void {
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.DNAME));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen_pos = self.pos;
+                try self.writeU16(0);
+                try self.writeNameRaw(target);
+                const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
+                mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
+                self.countRecord();
+            }
+
+            /// 写入 HINFO 记录（RFC 1035 §3.3.2 / RFC 8482）：cpu 与 os 各为一个 ≤255 字节的 character-string。
+            pub fn addHINFORecord(self: *Self, name: []const u8, ttl: u32, cpu: []const u8, os: []const u8) !void {
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.HINFO));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen_pos = self.pos;
+                try self.writeU16(0);
+                try self.writeCharString(cpu);
+                try self.writeCharString(os);
+                const rdlen = @as(u16, @intCast(self.pos - rdlen_pos - 2));
+                mem.writeInt(u16, self.buf[rdlen_pos..][0..2], rdlen, .big);
+                self.countRecord();
+            }
+
+            /// 写入 SSHFP 记录（RFC 4255 §3.1）：fingerprint 不可为空。
+            pub fn addSSHFPRecord(self: *Self, name: []const u8, ttl: u32, algorithm: u8, fp_type: u8, fingerprint: []const u8) !void {
+                if (fingerprint.len == 0) return Error.InvalidRData;
+                const rdlen = 2 + fingerprint.len;
+                if (rdlen > 0xFFFF) return Error.MessageTooLong;
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.SSHFP));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                try self.writeU16(@intCast(rdlen));
+                try self.writeU8(algorithm);
+                try self.writeU8(fp_type);
+                try self.ensureCapacity(fingerprint.len);
+                @memcpy(self.buf[self.pos..][0..fingerprint.len], fingerprint);
+                self.pos += fingerprint.len;
+                self.countRecord();
+            }
+
+            /// 写入 TLSA 记录（RFC 6698 §2.1）：cert_data 不可为空。
+            pub fn addTLSARecord(self: *Self, name: []const u8, ttl: u32, usage: u8, selector: u8, matching_type: u8, cert_data: []const u8) !void {
+                if (cert_data.len == 0) return Error.InvalidRData;
+                const rdlen = 3 + cert_data.len;
+                if (rdlen > 0xFFFF) return Error.MessageTooLong;
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.TLSA));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                try self.writeU16(@intCast(rdlen));
+                try self.writeU8(usage);
+                try self.writeU8(selector);
+                try self.writeU8(matching_type);
+                try self.ensureCapacity(cert_data.len);
+                @memcpy(self.buf[self.pos..][0..cert_data.len], cert_data);
+                self.pos += cert_data.len;
+                self.countRecord();
+            }
+
+            /// 写入 CDS 记录（RFC 7344 §3.1，线格式与 DS 相同）。
+            pub fn addCDSRecord(self: *Self, name: []const u8, ttl: u32, key_tag: u16, algorithm: u8, digest_type: u8, digest: []const u8) !void {
+                return self.addDsLike(.CDS, name, ttl, key_tag, algorithm, digest_type, digest);
+            }
+
+            /// 写入 CDNSKEY 记录（RFC 7344 §3.2，线格式与 DNSKEY 相同）。
+            pub fn addCDNSKEYRecord(self: *Self, name: []const u8, ttl: u32, flags: u16, protocol: u8, algorithm: u8, public_key: []const u8) !void {
+                return self.addDnskeyLike(.CDNSKEY, name, ttl, flags, protocol, algorithm, public_key);
+            }
+
+            /// 写入 CAA 记录（RFC 8659）。tag 须为 1..255 字节的 ASCII 字母数字，value 原样写入。
+            pub fn addCAARecord(self: *Self, name: []const u8, ttl: u32, flags: u8, tag: []const u8, value: []const u8) !void {
+                if (tag.len == 0 or tag.len > 255) return Error.InvalidRData;
+                for (tag) |c| {
+                    if (!std.ascii.isAlphanumeric(c)) return Error.InvalidRData;
+                }
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.CAA));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen = 2 + tag.len + value.len;
+                if (rdlen > 0xFFFF) return Error.MessageTooLong;
+                try self.writeU16(@intCast(rdlen));
+                try self.writeU8(flags);
+                try self.writeU8(@intCast(tag.len));
+                try self.ensureCapacity(tag.len + value.len);
+                @memcpy(self.buf[self.pos..][0..tag.len], tag);
+                self.pos += tag.len;
+                @memcpy(self.buf[self.pos..][0..value.len], value);
+                self.pos += value.len;
+                self.countRecord();
+            }
+
+            /// 写入 SVCB 记录（RFC 9460）。
+            pub fn addSVCBRecord(self: *Self, name: []const u8, ttl: u32, priority: u16, target: []const u8, params: []const u8) !void {
+                return self.addSvcbLike(Type.SVCB, name, ttl, priority, target, params);
+            }
+
+            /// 写入 HTTPS 记录（RFC 9460，与 SVCB 同格式）。
+            pub fn addHTTPSRecord(self: *Self, name: []const u8, ttl: u32, priority: u16, target: []const u8, params: []const u8) !void {
+                return self.addSvcbLike(Type.HTTPS, name, ttl, priority, target, params);
+            }
+
+            fn addSvcbLike(self: *Self, rtype: Type, name: []const u8, ttl: u32, priority: u16, target: []const u8, params: []const u8) !void {
+                if (priority == 0) {
+                    if (params.len != 0) return Error.InvalidRData;
+                } else {
+                    try validateSvcParams(params);
+                }
+                if (params.len > 0xFFFF) return Error.MessageTooLong;
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(rtype));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen_pos = self.pos;
+                try self.writeU16(0);
+                try self.writeU16(priority);
+                try self.writeNameRaw(target); // RFC 9460 §2.2: TargetName 不得压缩
+                const rdlen = (self.pos - rdlen_pos - 2) + params.len;
+                if (rdlen > 0xFFFF) return Error.MessageTooLong;
+                try self.ensureCapacity(params.len);
+                @memcpy(self.buf[self.pos..][0..params.len], params);
+                self.pos += params.len;
+                mem.writeInt(u16, self.buf[rdlen_pos..][0..2], @intCast(rdlen), .big);
+                self.countRecord();
+            }
+
+            fn writeTypeBitmap(self: *Self, types: []const u16) !void {
+                if (types.len > 1) {
+                    for (types[1..], types[0 .. types.len - 1]) |cur, prev| {
+                        if (cur <= prev) return Error.InvalidRData;
+                    }
+                }
+                var i: usize = 0;
+                while (i < types.len) {
+                    const window: u8 = @intCast(types[i] >> 8);
+                    var j = i;
+                    var max_off: usize = 0;
+                    while (j < types.len and types[j] >> 8 == window) : (j += 1) {
+                        max_off = types[j] & 0xFF;
+                    }
+                    const blen = max_off / 8 + 1;
+                    try self.ensureCapacity(2 + blen);
+                    self.buf[self.pos] = window;
+                    self.buf[self.pos + 1] = @intCast(blen);
+                    const bstart = self.pos + 2;
+                    @memset(self.buf[bstart..][0..blen], 0);
+                    var k = i;
+                    while (k < j) : (k += 1) {
+                        const off = types[k] & 0xFF;
+                        self.buf[bstart + off / 8] |= @as(u8, 0x80) >> @intCast(off % 8);
+                    }
+                    self.pos += 2 + blen;
+                    i = j;
+                }
+            }
+
+            /// 写入 DNSKEY 记录（RFC 4034；protocol 必须为 3）。
+            pub fn addDNSKEYRecord(self: *Self, name: []const u8, ttl: u32, flags: u16, protocol: u8, algorithm: u8, public_key: []const u8) !void {
+                return self.addDnskeyLike(.DNSKEY, name, ttl, flags, protocol, algorithm, public_key);
+            }
+
+            fn addDnskeyLike(self: *Self, rtype: Type, name: []const u8, ttl: u32, flags: u16, protocol: u8, algorithm: u8, public_key: []const u8) !void {
+                if (protocol != 3) return Error.InvalidRData;
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(rtype));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen = 4 + public_key.len;
+                if (rdlen > 0xFFFF) return Error.MessageTooLong;
+                try self.writeU16(@intCast(rdlen));
+                try self.writeU16(flags);
+                try self.writeU8(protocol);
+                try self.writeU8(algorithm);
+                try self.ensureCapacity(public_key.len);
+                @memcpy(self.buf[self.pos..][0..public_key.len], public_key);
+                self.pos += public_key.len;
+                self.countRecord();
+            }
+
+            /// 写入 DS 记录（RFC 4034）。digest 不可为空。
+            pub fn addDSRecord(self: *Self, name: []const u8, ttl: u32, key_tag: u16, algorithm: u8, digest_type: u8, digest: []const u8) !void {
+                return self.addDsLike(.DS, name, ttl, key_tag, algorithm, digest_type, digest);
+            }
+
+            fn addDsLike(self: *Self, rtype: Type, name: []const u8, ttl: u32, key_tag: u16, algorithm: u8, digest_type: u8, digest: []const u8) !void {
+                if (digest.len == 0) return Error.InvalidRData;
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(rtype));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen = 4 + digest.len;
+                if (rdlen > 0xFFFF) return Error.MessageTooLong;
+                try self.writeU16(@intCast(rdlen));
+                try self.writeU16(key_tag);
+                try self.writeU8(algorithm);
+                try self.writeU8(digest_type);
+                try self.ensureCapacity(digest.len);
+                @memcpy(self.buf[self.pos..][0..digest.len], digest);
+                self.pos += digest.len;
+                self.countRecord();
+            }
+
+            /// 写入 RRSIG 记录（RFC 4034）。signer name 不压缩；labels ≤ 127 且 signature 非空。
+            pub fn addRRSIGRecord(self: *Self, name: []const u8, ttl: u32, sig: Rrsig) !void {
+                if (sig.labels > 127 or sig.signature.len == 0) return Error.InvalidRData;
+                if (sig.signature.len > 0xFFFF) return Error.MessageTooLong;
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.RRSIG));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen_pos = self.pos;
+                try self.writeU16(0);
+                try self.writeU16(sig.type_covered);
+                try self.writeU8(sig.algorithm);
+                try self.writeU8(sig.labels);
+                try self.writeU32(sig.original_ttl);
+                try self.writeU32(sig.expiration);
+                try self.writeU32(sig.inception);
+                try self.writeU16(sig.key_tag);
+                try self.writeNameRaw(sig.signer); // RFC 4034 §3.1.7: 不得压缩
+                const rdlen = (self.pos - rdlen_pos - 2) + sig.signature.len;
+                if (rdlen > 0xFFFF) return Error.MessageTooLong;
+                try self.ensureCapacity(sig.signature.len);
+                @memcpy(self.buf[self.pos..][0..sig.signature.len], sig.signature);
+                self.pos += sig.signature.len;
+                mem.writeInt(u16, self.buf[rdlen_pos..][0..2], @intCast(rdlen), .big);
+                self.countRecord();
+            }
+
+            /// 写入 NSEC 记录（RFC 4034）。next_domain 不压缩；types 非空且须升序去重。
+            pub fn addNSECRecord(self: *Self, name: []const u8, ttl: u32, next_domain: []const u8, types: []const u16) !void {
+                if (types.len == 0) return Error.InvalidRData;
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.NSEC));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen_pos = self.pos;
+                try self.writeU16(0);
+                try self.writeNameRaw(next_domain); // RFC 4034 §4.1.1: 不压缩
+                try self.writeTypeBitmap(types);
+                if (self.pos - rdlen_pos - 2 > 0xFFFF) return Error.MessageTooLong;
+                mem.writeInt(u16, self.buf[rdlen_pos..][0..2], @intCast(self.pos - rdlen_pos - 2), .big);
+                self.countRecord();
+            }
+
+            /// 写入 NSEC3PARAM 记录（RFC 5155）。salt 须 ≤255 字节。
+            pub fn addNSEC3PARAMRecord(self: *Self, name: []const u8, ttl: u32, hash_algorithm: u8, flags: u8, iterations: u16, salt: []const u8) !void {
+                if (salt.len > 255) return Error.InvalidRData;
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.NSEC3PARAM));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                try self.writeU16(@intCast(5 + salt.len));
+                try self.writeU8(hash_algorithm);
+                try self.writeU8(flags);
+                try self.writeU16(iterations);
+                try self.writeU8(@intCast(salt.len));
+                try self.ensureCapacity(salt.len);
+                @memcpy(self.buf[self.pos..][0..salt.len], salt);
+                self.pos += salt.len;
+                self.countRecord();
+            }
+
+            /// 写入 NSEC3 记录（RFC 5155）。salt ≤255 字节，next_hashed_owner 须 1..255 字节；types 须升序。
+            pub fn addNSEC3Record(self: *Self, name: []const u8, ttl: u32, n3: Nsec3) !void {
+                if (n3.salt.len > 255 or n3.next_hashed_owner.len == 0 or n3.next_hashed_owner.len > 255) return Error.InvalidRData;
+                if (n3.hash_algorithm == 1 and n3.next_hashed_owner.len != 20) return Error.InvalidRData;
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.beginDataRecord();
+                try self.writeName(name);
+                try self.writeU16(@backingInt(Type.NSEC3));
+                try self.writeU16(1);
+                try self.writeU32(ttl);
+                const rdlen_pos = self.pos;
+                try self.writeU16(0);
+                try self.writeU8(n3.hash_algorithm);
+                try self.writeU8(n3.flags);
+                try self.writeU16(n3.iterations);
+                try self.writeU8(@intCast(n3.salt.len));
+                try self.ensureCapacity(n3.salt.len);
+                @memcpy(self.buf[self.pos..][0..n3.salt.len], n3.salt);
+                self.pos += n3.salt.len;
+                try self.writeU8(@intCast(n3.next_hashed_owner.len));
+                try self.ensureCapacity(n3.next_hashed_owner.len);
+                @memcpy(self.buf[self.pos..][0..n3.next_hashed_owner.len], n3.next_hashed_owner);
+                self.pos += n3.next_hashed_owner.len;
+                try self.writeTypeBitmap(n3.types);
+                if (self.pos - rdlen_pos - 2 > 0xFFFF) return Error.MessageTooLong;
+                mem.writeInt(u16, self.buf[rdlen_pos..][0..2], @intCast(self.pos - rdlen_pos - 2), .big);
+                self.countRecord();
+            }
+
+            /// 写入 Question（必须先于所有 RR 及非 question 分区设置）
+            pub fn addQuestion(self: *Self, qname: []const u8, qtype: Type, qclass: u16) !void {
+                if (self.tsig_added or self.section != .question or self.an != 0 or self.ns != 0 or self.ar != 0) {
+                    return Error.InvalidRecordOrder;
+                }
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                try self.writeName(qname);
+                try self.ensureCapacity(4);
+                const p = self.pos;
+                mem.writeInt(u16, self.buf[p..][0..2], @backingInt(qtype), .big);
+                mem.writeInt(u16, self.buf[p + 2 ..][0..2], qclass, .big);
+                self.pos = p + 4;
+                self.qd += 1;
+            }
+
+            /// 从已解析请求报文 `msg_buf` 中直接回显一条 `Question`（支持压缩或未压缩 QNAME）。
+            pub fn addQuestionFrom(self: *Self, msg_buf: []const u8, q: Question) Error!void {
+                if (self.tsig_added or self.section != .question or self.an != 0 or self.ns != 0 or self.ar != 0) {
+                    return Error.InvalidRecordOrder;
+                }
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+
+                // 首名且请求 QNAME 无压缩指针时单趟完成标签校验与转义字符检测（XDP 同址改写免拷贝，零栈缓冲）。
+                if ((max_compression == 0 or (self.compression_count == 0 and self.first_unindexed_pos == 0)) and
+                    msg_buf.len >= MESSAGE_POINTER_FLOOR and msg_buf.len <= 0xFFFF and
+                    q.name_pos >= MESSAGE_POINTER_FLOOR and q.qname_end_pos > q.name_pos and q.qname_end_pos <= msg_buf.len)
+                {
+                    const raw = msg_buf[q.name_pos..q.qname_end_pos];
+                    if (raw.len <= MAX_NAME_LENGTH) {
+                        var scan: usize = 0;
+                        var is_clean = true;
+                        const uncompressed = while (scan < raw.len) {
+                            const llen = raw[scan];
+                            if (llen == 0) break (scan + 1 == raw.len);
+                            if (llen > 63 or scan + 1 + llen >= raw.len) break false;
+                            for (raw[scan + 1 ..][0..llen]) |ch| {
+                                if (ch == '.' or ch == '\\' or ch < 0x21 or ch > 0x7E) is_clean = false;
+                            }
+                            scan += 1 + llen;
+                        } else false;
+
+                        if (uncompressed) {
+                            const wire_len = raw.len;
+                            try self.ensureCapacity(wire_len + 4);
+                            const start = self.pos;
+                            const dst = self.buf[start..][0..wire_len];
+                            const d_addr = @intFromPtr(dst.ptr);
+                            const s_addr = @intFromPtr(raw.ptr);
+                            if (d_addr < s_addr) {
+                                mem.copyForwards(u8, dst, raw);
+                            } else if (d_addr > s_addr) {
+                                mem.copyBackwards(u8, dst, raw);
+                            }
+                            const p = start + wire_len;
+                            mem.writeInt(u16, self.buf[p..][0..2], @backingInt(q.qtype), .big);
+                            mem.writeInt(u16, self.buf[p + 2 ..][0..2], q.qclass, .big);
+                            self.pos = p + 4;
+                            if (wire_len > 1 and start <= MAX_POINTER_OFFSET) {
+                                if (self.first_unindexed_pos == 0) {
+                                    self.first_unindexed_pos = @intCast(start);
+                                    self.first_wire_clean = is_clean;
+                                }
+                                self.last_wire_pos = @intCast(start);
+                                self.last_wire_clean = is_clean;
+                            }
+                            self.qd += 1;
+                            return;
+                        }
+                    }
+                }
+
+                var wire: [MAX_NAME_LENGTH]u8 = undefined;
+                var cur = NameCursor.initInMessage(msg_buf, q.name_pos);
+                var wpos: usize = 0;
+                var n_labels: usize = 0;
+                while (try cur.next()) |lbl| {
+                    n_labels += 1;
+                    wire[wpos] = @intCast(lbl.len);
+                    @memcpy(wire[wpos + 1 ..][0..lbl.len], lbl);
+                    wpos += 1 + lbl.len;
+                }
+                if (cur.wire_end != q.qname_end_pos) return Error.InvalidOffset;
+                wire[wpos] = 0;
+                try self.writeDecodedWire(&wire, .{ .wire_len = wpos + 1, .n_labels = n_labels }, true);
+                try self.ensureCapacity(4);
+                const p = self.pos;
+                mem.writeInt(u16, self.buf[p..][0..2], @backingInt(q.qtype), .big);
+                mem.writeInt(u16, self.buf[p + 2 ..][0..2], q.qclass, .big);
+                self.pos = p + 4;
+                self.qd += 1;
+            }
+
+            pub fn setEdns(self: *Self, edns: Edns) !void {
+                if (self.tsig_added) return Error.InvalidRecordOrder;
+                if (self.opt_added) return Error.MultipleOptRecords;
+                const opt_len = try edns.wireLen();
+                try self.ensureCapacity(opt_len);
+                try encodeOptRecord(self.buf[self.buf.len - opt_len .. self.buf.len], edns);
+                self.opt_added = true;
+                self.reserved_bytes = @intCast(opt_len);
+            }
+
+            pub fn updateEdns(self: *Self, edns: Edns) !void {
+                if (self.reserved_bytes == 0) return Error.InvalidRecordOrder;
+                const opt_len = try edns.wireLen();
+                if (opt_len > self.buf.len -| self.pos) return Error.BufferTooSmall;
+                try encodeOptRecord(self.buf[self.buf.len - opt_len .. self.buf.len], edns);
+                self.reserved_bytes = @intCast(opt_len);
+            }
+
+            pub fn flushEdns(self: *Self) void {
+                if (self.reserved_bytes != 0) {
+                    const opt_len: usize = self.reserved_bytes;
+                    const explicit_additional = (self.section == .additional) and !self.implicit_opt_section;
+                    self.reserved_bytes = 0;
+                    self.section = .additional;
+                    self.implicit_opt_section = !explicit_additional;
+                    const tail_start = self.buf.len - opt_len;
+                    if (self.pos != tail_start) {
+                        mem.copyForwards(u8, self.buf[self.pos..][0..opt_len], self.buf[tail_start..self.buf.len]);
+                    }
+                    self.pos += opt_len;
+                    self.ar += 1;
+                }
+            }
+
+            inline fn slicesOverlap(a: []const u8, b: []const u8) bool {
+                return a.len > 0 and b.len > 0 and
+                    @intFromPtr(a.ptr) < @intFromPtr(b.ptr) + b.len and
+                    @intFromPtr(b.ptr) < @intFromPtr(a.ptr) + a.len;
+            }
+
+            fn encodeOptRecord(dest: []u8, edns: Edns) Error!void {
+                if (dest.len < 11 or dest.len - 11 > 0xFFFF) return Error.InvalidRData;
+                if ((edns.preserve_raw_options and slicesOverlap(dest, edns.options_raw)) or
+                    slicesOverlap(dest, edns.extra_options))
+                {
+                    return Error.BufferTooSmall;
+                }
+
+                // 预先暂存至多 16B ECS 地址与 32B Server Cookie，使 XDP 原地改写报文（dest 与 query 重叠）不会踩踏源切片。
+                var ecs_addr_buf: [16]u8 = undefined;
+                var ecs_addr_len: usize = 0;
+                if (edns.ecs) |ecs| {
+                    ecs_addr_len = (@as(usize, ecs.source_prefix) + 7) / 8;
+                    if (ecs.address.len < ecs_addr_len or ecs_addr_len > ecs_addr_buf.len) return Error.MalformedECS;
+                    @memcpy(ecs_addr_buf[0..ecs_addr_len], ecs.address[0..ecs_addr_len]);
+                }
+                var cookie_srv_buf: [32]u8 = undefined;
+                var cookie_srv_len: usize = 0;
+                if (edns.cookie) |cookie| {
+                    cookie_srv_len = cookie.server.len;
+                    if (cookie_srv_len > cookie_srv_buf.len) return Error.MalformedCookie;
+                    @memcpy(cookie_srv_buf[0..cookie_srv_len], cookie.server);
+                }
+
+                dest[0] = 0;
+                mem.writeInt(u16, dest[1..3], @backingInt(Type.OPT), .big);
+                mem.writeInt(u16, dest[3..5], edns.udp_payload_size, .big);
+                const flags: u32 = (if (edns.dnssec_ok) @as(u32, 0x8000) else 0) | @as(u32, edns.z_flags);
+                const ttl = (@as(u32, edns.extended_rcode) << 24) |
+                    (@as(u32, edns.version) << 16) | flags;
+                mem.writeInt(u32, dest[5..9], ttl, .big);
+                const rdlen: u16 = @intCast(dest.len - 11);
+                mem.writeInt(u16, dest[9..11], rdlen, .big);
+
+                var pos: usize = 11;
+                if (edns.ecs) |ecs| {
+                    if (pos + 8 + ecs_addr_len > dest.len) return Error.MalformedECS;
+                    mem.writeInt(u16, dest[pos..][0..2], @backingInt(OptionCode.ECS), .big);
+                    mem.writeInt(u16, dest[pos + 2 ..][0..2], @intCast(4 + ecs_addr_len), .big);
+                    mem.writeInt(u16, dest[pos + 4 ..][0..2], ecs.family, .big);
+                    dest[pos + 6] = ecs.source_prefix;
+                    dest[pos + 7] = ecs.scope_prefix;
+                    pos += 8;
+                    @memcpy(dest[pos..][0..ecs_addr_len], ecs_addr_buf[0..ecs_addr_len]);
+                    if (ecs_addr_len > 0) {
+                        const rem: u3 = @intCast(ecs.source_prefix % 8);
+                        if (rem != 0) dest[pos + ecs_addr_len - 1] &= @as(u8, 0xFF) << @intCast(8 - @as(u4, rem));
+                    }
+                    pos += ecs_addr_len;
+                }
+                if (edns.cookie) |cookie| {
+                    const opt_len = 8 + cookie_srv_len;
+                    if (pos + 4 + opt_len > dest.len) return Error.MalformedCookie;
+                    mem.writeInt(u16, dest[pos..][0..2], @backingInt(OptionCode.COOKIE), .big);
+                    mem.writeInt(u16, dest[pos + 2 ..][0..2], @intCast(opt_len), .big);
+                    pos += 4;
+                    @memcpy(dest[pos..][0..8], &cookie.client);
+                    pos += 8;
+                    @memcpy(dest[pos..][0..cookie_srv_len], cookie_srv_buf[0..cookie_srv_len]);
+                    pos += cookie_srv_len;
+                }
+                if (edns.preserve_raw_options and edns.options_raw.len > 0) {
+                    var it = edns.optionsIterator();
+                    while (try it.next()) |opt| {
+                        if (opt.code == .ECS or opt.code == .COOKIE) continue;
+                        if (pos + 4 + opt.data.len > dest.len) return Error.InvalidRData;
+                        mem.writeInt(u16, dest[pos..][0..2], @backingInt(opt.code), .big);
+                        mem.writeInt(u16, dest[pos + 2 ..][0..2], @intCast(opt.data.len), .big);
+                        pos += 4;
+                        @memcpy(dest[pos..][0..opt.data.len], opt.data);
+                        pos += opt.data.len;
+                    }
+                }
+                if (edns.extra_options.len > 0) {
+                    if (pos + edns.extra_options.len > dest.len) return Error.InvalidRData;
+                    @memcpy(dest[pos..][0..edns.extra_options.len], edns.extra_options);
+                    pos += edns.extra_options.len;
+                }
+                if (pos != dest.len) return Error.InvalidRData;
+            }
+
+            fn flushReservedEdns(self: *Self) bool {
+                if (self.reserved_bytes != 0) {
+                    const opt_len: usize = self.reserved_bytes;
+                    self.reserved_bytes = 0;
+                    self.section = .additional;
+                    self.implicit_opt_section = false;
+                    const tail_start = self.buf.len - opt_len;
+                    if (self.pos != tail_start) {
+                        mem.copyForwards(u8, self.buf[self.pos..][0..opt_len], self.buf[tail_start..self.buf.len]);
+                    }
+                    self.pos += opt_len;
+                    self.ar += 1;
+                    return true;
+                }
+                return false;
+            }
+
+            pub fn addOptRecord(self: *Self, edns: Edns) !void {
+                if (self.tsig_added) return Error.InvalidRecordOrder;
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                if (self.opt_added) return Error.MultipleOptRecords;
+                const opt_len = try edns.wireLen();
+                try self.ensureCapacity(opt_len);
+                try encodeOptRecord(self.buf[self.pos..][0..opt_len], edns);
+                const explicit_additional = (self.section == .additional) and !self.implicit_opt_section;
+                self.opt_added = true;
+                try self.setSection(.additional);
+                self.implicit_opt_section = !explicit_additional;
                 self.pos += opt_len;
-                self.ar += 1;
+                self.countRecord();
+            }
+
+            pub fn addOptRecordRaw(self: *Self, udp_payload_size: u16, ttl: u32, options: []const u8) !void {
+                if (options.len > 0xFFFF) return Error.MessageTooLong;
+                if (self.tsig_added) return Error.InvalidRecordOrder;
+                const snap = self.snapshot();
+                errdefer self.restore(snap);
+                if (self.opt_added) return Error.MultipleOptRecords;
+                try validateOptRdata(options);
+                const explicit_additional = (self.section == .additional) and !self.implicit_opt_section;
+                self.opt_added = true;
+                try self.setSection(.additional);
+                self.implicit_opt_section = !explicit_additional;
+
+                try self.writeU8(0);
+                try self.writeU16(@backingInt(Type.OPT));
+                try self.writeU16(udp_payload_size);
+                try self.writeU32(ttl);
+                try self.writeU16(@intCast(options.len));
+                try self.ensureCapacity(options.len);
+                @memcpy(self.buf[self.pos..][0..options.len], options);
+                self.pos += options.len;
+                self.countRecord();
+            }
+
+            fn insertCompressionEntry(self: *Self, h: u32, pos: usize) void {
+                if (max_compression == 0 or self.compression_count >= max_compression or pos > MAX_POINTER_OFFSET) return;
+                const bucket: u8 = if (BUCKET_COUNT > 0) @as(u8, @truncate(h)) & BUCKET_MASK else 0;
+                const idx = self.compression_count;
+                if (BUCKET_COUNT > 0 and idx == BUCKET_THRESHOLD) {
+                    self.compression_buckets = @splat(EMPTY_BUCKET);
+                    for (0..BUCKET_THRESHOLD) |j| {
+                        const b = self.compression_table[j].bucket;
+                        self.compression_table[j].prev = self.compression_buckets[b];
+                        self.compression_buckets[b] = @intCast(j);
+                    }
+                }
+                const prev = if (BUCKET_COUNT > 0 and idx >= BUCKET_THRESHOLD) self.compression_buckets[bucket] else EMPTY_BUCKET;
+                self.compression_table[idx] = .{
+                    .hash = h,
+                    .pos = @intCast(pos),
+                    .prev = prev,
+                    .bucket = bucket,
+                };
+                if (BUCKET_COUNT > 0 and idx >= BUCKET_THRESHOLD) {
+                    self.compression_buckets[bucket] = idx;
+                }
+                self.compression_count = idx + 1;
+            }
+
+            fn flushFirstUnindexed(self: *Self) void {
+                if (max_compression == 0 or self.first_unindexed_pos == 0) return;
+                const start: usize = self.first_unindexed_pos;
+                self.first_unindexed_pos = 0;
+                if (start >= self.pos) return;
+                var end = start;
+                while (end < self.pos and self.buf[end] != 0) {
+                    const len: usize = self.buf[end];
+                    if (len > 63 or end + 1 + len >= self.pos) return;
+                    end += 1 + len;
+                }
+                if (end >= self.pos or self.buf[end] != 0) return;
+                const wire_no_root = self.buf[start..end];
+                var off: usize = 0;
+                while (off < wire_no_root.len) {
+                    const pos = start + off;
+                    if (pos > MAX_POINTER_OFFSET or self.compression_count >= max_compression) break;
+                    self.insertCompressionEntry(hashWireSuffix(wire_no_root[off..]), pos);
+                    off += 1 + @as(usize, wire_no_root[off]);
+                }
+            }
+
+            inline fn registerWireSuffixes(
+                self: *Self,
+                wire_no_root: []const u8,
+                max_labels: usize,
+                cached_hashes: ?*const [16]u32,
+                start: usize,
+            ) void {
+                if (max_compression == 0) return;
+                var off: usize = 0;
+                var k: usize = 0;
+                while (off < wire_no_root.len and k < max_labels) : (k += 1) {
+                    const pos = start + off;
+                    if (pos > MAX_POINTER_OFFSET or self.compression_count >= max_compression) return;
+                    const h = if (cached_hashes != null and k < 16)
+                        cached_hashes.?[k]
+                    else
+                        hashWireSuffix(wire_no_root[off..]);
+                    self.insertCompressionEntry(h, pos);
+                    off += 1 + @as(usize, wire_no_root[off]);
+                }
+            }
+
+            fn isWireClean(wire_no_root: []const u8) bool {
+                var off: usize = 0;
+                while (off < wire_no_root.len) {
+                    const llen: usize = wire_no_root[off];
+                    for (wire_no_root[off + 1 .. off + 1 + llen]) |b| {
+                        if (b == '.' or b == '\\') return false;
+                    }
+                    off += 1 + llen;
+                }
                 return true;
             }
-            return false;
-        }
 
-        /// 立即在附加区（additional）写入 EDNS(0) OPT 记录（RFC 6891）。
-        /// 若调用前未显式 `setSection(.additional)`，后续若未显式声明附加区而继续调用 `add*Record`
-        /// 将返回 `error.InvalidRecordOrder`，防止误把回答记录写进附加区造成静默 NODATA；
-        /// 服务端推荐优先使用不改变分区的 `setEdns`。
-        pub fn addOptRecord(self: *Builder, edns: Edns) !void {
-            if (self.tsig_added) return Error.InvalidRecordOrder;
-            const snap = self.snapshot(); // 先快照（含 section），失败可完全回滚
-            errdefer self.restore(snap);
-            if (self.opt_added) return Error.MultipleOptRecords;
-            const opt_len = try edns.wireLen();
-            try self.ensureCapacity(opt_len);
-            try encodeOptRecord(self.buf[self.pos..][0..opt_len], edns);
-            const explicit_additional = (self.section == .additional) and !self.implicit_opt_section;
-            self.opt_added = true;
-            try self.setSection(.additional);
-            self.implicit_opt_section = !explicit_additional;
-            self.pos += opt_len;
-            self.countRecord();
-        }
-
-        /// 低级：写入 OPT 记录，options 为调用方自行编码的完整 RDATA。
-        /// 与 `addOptRecord` 共用「至多一个 OPT」及选项严格编码约束（RFC 6891 §6.1.1/§6.1.2、RFC 7873）。
-        pub fn addOptRecordRaw(self: *Builder, udp_payload_size: u16, ttl: u32, options: []const u8) !void {
-            if (options.len > 0xFFFF) return Error.MessageTooLong;
-            if (self.tsig_added) return Error.InvalidRecordOrder;
-            const snap = self.snapshot(); // 先快照（含 section），失败可完全回滚
-            errdefer self.restore(snap);
-            if (self.opt_added) return Error.MultipleOptRecords;
-            try validateOptRdata(options);
-            const explicit_additional = (self.section == .additional) and !self.implicit_opt_section;
-            self.opt_added = true;
-            try self.setSection(.additional);
-            self.implicit_opt_section = !explicit_additional;
-
-            try self.writeU8(0);
-            try self.writeU16(@backingInt(Type.OPT));
-            try self.writeU16(udp_payload_size);
-            try self.writeU32(ttl);
-            try self.writeU16(@intCast(options.len));
-            try self.ensureCapacity(options.len);
-            @memcpy(self.buf[self.pos..][0..options.len], options);
-            self.pos += options.len;
-            self.countRecord();
-        }
-
-        fn insertCompressionEntry(self: *Builder, h: u32, pos: usize) void {
-            if (self.compression_count >= MAX_COMPRESSION or pos > MAX_POINTER_OFFSET) return;
-            const bucket: u8 = @as(u8, @truncate(h)) & BUCKET_MASK;
-            const idx = self.compression_count;
-            if (idx == BUCKET_THRESHOLD) {
-                self.compression_buckets = @splat(EMPTY_BUCKET);
-                for (0..BUCKET_THRESHOLD) |j| {
-                    const b = self.compression_table[j].bucket;
-                    self.compression_table[j].prev = self.compression_buckets[b];
-                    self.compression_buckets[b] = @intCast(j);
+            fn recordWrittenName(self: *Self, start: usize, is_clean: bool) void {
+                if (start > MAX_POINTER_OFFSET) return;
+                if (self.first_unindexed_pos == 0 and self.compression_count == 0) {
+                    self.first_unindexed_pos = @intCast(start);
+                    self.first_wire_clean = is_clean;
                 }
-            }
-            const prev = if (idx >= BUCKET_THRESHOLD) self.compression_buckets[bucket] else EMPTY_BUCKET;
-            self.compression_table[idx] = .{
-                .hash = h,
-                .pos = @intCast(pos),
-                .prev = prev,
-                .bucket = bucket,
-            };
-            if (idx >= BUCKET_THRESHOLD) {
-                self.compression_buckets[bucket] = idx;
-            }
-            self.compression_count = idx + 1;
-        }
-
-        /// 将首个延迟索引的非根域名（完整未压缩展开在 `self.buf[first_unindexed_pos..]`）补入压缩表。
-        fn flushFirstUnindexed(self: *Builder) void {
-            if (self.first_unindexed_pos == 0) return;
-            const start: usize = self.first_unindexed_pos;
-            self.first_unindexed_pos = 0;
-            if (start >= self.pos) return;
-            var end = start;
-            var offsets: [128]u8 = undefined;
-            var n_labels: usize = 0;
-            while (end < self.pos and self.buf[end] != 0) {
-                const len: usize = self.buf[end];
-                if (len > 63 or end + 1 + len >= self.pos or n_labels == offsets.len or end - start > std.math.maxInt(u8)) return;
-                offsets[n_labels] = @intCast(end - start);
-                n_labels += 1;
-                end += 1 + len;
-            }
-            if (end >= self.pos or self.buf[end] != 0) return;
-            const wire_no_root = self.buf[start..end];
-            for (offsets[0..n_labels]) |off| {
-                const pos = start + off;
-                if (pos > MAX_POINTER_OFFSET or self.compression_count >= MAX_COMPRESSION) break;
-                self.insertCompressionEntry(hashWireSuffix(wire_no_root[off..]), pos);
-            }
-        }
-
-        fn registerWireSuffixes(
-            self: *Builder,
-            wire_no_root: []const u8,
-            offsets_slice: []const u8,
-            cached_hashes: ?*const [16]u32,
-            start: usize,
-        ) void {
-            for (offsets_slice, 0..) |off, k| {
-                const pos = start + off;
-                if (pos > MAX_POINTER_OFFSET or self.compression_count >= MAX_COMPRESSION) return;
-                const h = if (cached_hashes != null and k < 16)
-                    cached_hashes.?[k]
-                else
-                    hashWireSuffix(wire_no_root[off..]);
-                self.insertCompressionEntry(h, pos);
-            }
-        }
-
-        fn writeDecodedWire(
-            self: *Builder,
-            wire: *const [MAX_NAME_LENGTH]u8,
-            offsets: *const [128]u8,
-            decoded: DecodedPresentationName,
-            allow_compress: bool,
-        ) Error!void {
-            if (decoded.n_labels == 0) {
-                try self.ensureCapacity(1);
-                self.buf[self.pos] = 0;
-                self.pos += 1;
-                return;
+                self.last_wire_pos = @intCast(start);
+                self.last_wire_clean = is_clean;
             }
 
-            if (self.compression_count == 0 and self.first_unindexed_pos == 0) {
+            fn writeDecodedWire(
+                self: *Self,
+                wire: *const [MAX_NAME_LENGTH]u8,
+                decoded: DecodedPresentationName,
+                allow_compress: bool,
+            ) Error!void {
+                if (decoded.n_labels == 0) {
+                    try self.ensureCapacity(1);
+                    self.buf[self.pos] = 0;
+                    self.pos += 1;
+                    return;
+                }
+
+                const wire_no_root = wire[0 .. decoded.wire_len - 1];
+                const is_clean = isWireClean(wire_no_root);
+
+                if (max_compression == 0 or (self.compression_count == 0 and self.first_unindexed_pos == 0)) {
+                    const start = self.pos;
+                    try self.ensureCapacity(decoded.wire_len);
+                    @memcpy(self.buf[start..][0..decoded.wire_len], wire[0..decoded.wire_len]);
+                    self.pos = start + decoded.wire_len;
+                    self.recordWrittenName(start, is_clean);
+                    return;
+                }
+
+                if (self.first_unindexed_pos != 0) self.flushFirstUnindexed();
+
                 const start = self.pos;
-                try self.ensureCapacity(decoded.wire_len);
-                @memcpy(self.buf[start..][0..decoded.wire_len], wire[0..decoded.wire_len]);
-                self.pos = start + decoded.wire_len;
-                if (start <= MAX_POINTER_OFFSET) self.first_unindexed_pos = @intCast(start);
-                return;
-            }
 
-            if (self.first_unindexed_pos != 0) self.flushFirstUnindexed();
+                if (allow_compress and self.compression_count > 0) {
+                    var suffix_hashes: [16]u32 = undefined;
+                    var off: usize = 0;
+                    var k: usize = 0;
+                    while (off < wire_no_root.len) : (k += 1) {
+                        const suffix = wire_no_root[off..];
+                        const suffix_hash = hashWireSuffix(suffix);
+                        if (k < 16) suffix_hashes[k] = suffix_hash;
 
-            const wire_no_root = wire[0 .. decoded.wire_len - 1];
-            const start = self.pos;
-
-            if (allow_compress and self.compression_count > 0) {
-                var suffix_hashes: [16]u32 = undefined;
-                for (offsets[0..decoded.n_labels], 0..) |off, k| {
-                    const suffix = wire_no_root[off..];
-                    const suffix_hash = hashWireSuffix(suffix);
-                    if (k < 16) suffix_hashes[k] = suffix_hash;
-
-                    var matched_pos: ?u16 = null;
-                    if (self.compression_count <= BUCKET_THRESHOLD) {
-                        for (self.compression_table[0..self.compression_count]) |entry| {
-                            if (entry.hash == suffix_hash and self.nameMatchesWireAt(entry.pos, suffix)) {
-                                matched_pos = entry.pos;
-                                break;
+                        var matched_pos: ?u16 = null;
+                        if (BUCKET_COUNT == 0 or self.compression_count <= BUCKET_THRESHOLD) {
+                            for (self.compression_table[0..self.compression_count]) |entry| {
+                                if (entry.hash == suffix_hash and self.nameMatchesWireAt(entry.pos, suffix)) {
+                                    matched_pos = entry.pos;
+                                    break;
+                                }
+                            }
+                        } else {
+                            const bucket: u8 = @as(u8, @truncate(suffix_hash)) & BUCKET_MASK;
+                            var idx = self.compression_buckets[bucket];
+                            while (idx != EMPTY_BUCKET) : (idx = self.compression_table[idx].prev) {
+                                const entry = self.compression_table[idx];
+                                if (entry.hash == suffix_hash and self.nameMatchesWireAt(entry.pos, suffix)) {
+                                    matched_pos = entry.pos;
+                                    break;
+                                }
                             }
                         }
-                    } else {
-                        const bucket: u8 = @as(u8, @truncate(suffix_hash)) & BUCKET_MASK;
-                        var idx = self.compression_buckets[bucket];
-                        while (idx != EMPTY_BUCKET) : (idx = self.compression_table[idx].prev) {
-                            const entry = self.compression_table[idx];
-                            if (entry.hash == suffix_hash and self.nameMatchesWireAt(entry.pos, suffix)) {
-                                matched_pos = entry.pos;
-                                break;
+
+                        if (matched_pos) |target_pos| {
+                            const prefix_bytes: usize = off;
+                            try self.ensureCapacity(prefix_bytes + 2);
+                            if (prefix_bytes > 0) {
+                                @memcpy(self.buf[start..][0..prefix_bytes], wire[0..prefix_bytes]);
                             }
+                            self.buf[start + prefix_bytes] = 0xC0 | @as(u8, @intCast(target_pos >> 8));
+                            self.buf[start + prefix_bytes + 1] = @as(u8, @intCast(target_pos & 0xFF));
+                            self.pos = start + prefix_bytes + 2;
+                            self.registerWireSuffixes(wire_no_root, k, &suffix_hashes, start);
+                            if (prefix_bytes > 0 and start <= MAX_POINTER_OFFSET) {
+                                self.last_wire_pos = @intCast(start);
+                                self.last_wire_clean = is_clean;
+                            } else {
+                                self.last_wire_pos = target_pos;
+                                self.last_wire_clean = is_clean;
+                            }
+                            return;
                         }
+                        off += 1 + @as(usize, wire_no_root[off]);
                     }
 
-                    if (matched_pos) |target_pos| {
-                        const prefix_bytes: usize = off;
-                        try self.ensureCapacity(prefix_bytes + 2);
-                        if (prefix_bytes > 0) {
-                            @memcpy(self.buf[start..][0..prefix_bytes], wire[0..prefix_bytes]);
-                        }
-                        self.buf[start + prefix_bytes] = 0xC0 | @as(u8, @intCast(target_pos >> 8));
-                        self.buf[start + prefix_bytes + 1] = @as(u8, @intCast(target_pos & 0xFF));
-                        self.pos = start + prefix_bytes + 2;
-                        self.registerWireSuffixes(wire_no_root, offsets[0..k], &suffix_hashes, start);
-                        return;
-                    }
+                    try self.ensureCapacity(decoded.wire_len);
+                    @memcpy(self.buf[start..][0..decoded.wire_len], wire[0..decoded.wire_len]);
+                    self.pos = start + decoded.wire_len;
+                    self.registerWireSuffixes(wire_no_root, decoded.n_labels, &suffix_hashes, start);
+                    self.recordWrittenName(start, is_clean);
+                    return;
                 }
 
                 try self.ensureCapacity(decoded.wire_len);
                 @memcpy(self.buf[start..][0..decoded.wire_len], wire[0..decoded.wire_len]);
                 self.pos = start + decoded.wire_len;
-                self.registerWireSuffixes(wire_no_root, offsets[0..decoded.n_labels], &suffix_hashes, start);
-                return;
+                self.registerWireSuffixes(wire_no_root, decoded.n_labels, null, start);
+                self.recordWrittenName(start, is_clean);
             }
 
-            try self.ensureCapacity(decoded.wire_len);
-            @memcpy(self.buf[start..][0..decoded.wire_len], wire[0..decoded.wire_len]);
-            self.pos = start + decoded.wire_len;
-            self.registerWireSuffixes(wire_no_root, offsets[0..decoded.n_labels], null, start);
-        }
-
-        /// 写入域名，支持压缩指针（基于线格式后缀统一支持普通名与 RFC 1035 §5.1 转义名压缩）。
-        fn writeName(self: *Builder, name: []const u8) !void {
-            if (name.len == 0 or mem.eql(u8, name, ".")) {
-                try self.ensureCapacity(1);
-                self.buf[self.pos] = 0;
-                self.pos += 1;
-                return;
+            inline fn emitPointer(self: *Self, target_pos: u16) Error!void {
+                try self.ensureCapacity(2);
+                const p = self.pos;
+                self.buf[p] = 0xC0 | @as(u8, @intCast(target_pos >> 8));
+                self.buf[p + 1] = @truncate(target_pos);
+                self.pos = p + 2;
             }
 
-            // 首条非根域名零缓冲零哈希直写快路径（覆盖绝大多数单问题查询与响应首名）
-            if (self.compression_count == 0 and self.first_unindexed_pos == 0) {
+            inline fn tryWriteDirectPlainName(self: *Self, name: []const u8) Error!bool {
                 const s = if (name.len > 1 and name[name.len - 1] == '.') name[0 .. name.len - 1] else name;
                 if (s.len == 0) return Error.MalformedName;
-                if (s.len + 2 <= MAX_NAME_LENGTH and s.len + 2 <= (self.buf.len -| self.reserved_bytes) -| self.pos) {
-                    const start = self.pos;
-                    var out = start;
-                    var len_slot = out;
-                    out += 1;
-                    var llen: usize = 0;
-                    var has_escape = false;
-                    for (s) |b| {
-                        if (b == '\\') {
-                            has_escape = true;
-                            break;
-                        }
-                        if (b == '.') {
-                            if (llen == 0) return Error.MalformedName;
-                            if (llen > 63) return Error.LabelTooLong;
-                            self.buf[len_slot] = @intCast(llen);
-                            len_slot = out;
-                            out += 1;
-                            llen = 0;
-                        } else {
-                            self.buf[out] = b;
-                            out += 1;
-                            llen += 1;
-                        }
-                    }
-                    if (!has_escape) {
+                if (s.len + 2 > MAX_NAME_LENGTH or s.len + 2 > (self.buf.len -| self.reserved_bytes) -| self.pos) {
+                    return false;
+                }
+                const start = self.pos;
+                var out = start + 1;
+                var len_slot = start;
+                var llen: usize = 0;
+                for (s) |b| {
+                    if (b == '\\') return false;
+                    if (b == '.') {
                         if (llen == 0) return Error.MalformedName;
                         if (llen > 63) return Error.LabelTooLong;
                         self.buf[len_slot] = @intCast(llen);
-                        self.buf[out] = 0;
-                        self.pos = out + 1;
-                        if (start <= MAX_POINTER_OFFSET) self.first_unindexed_pos = @intCast(start);
-                        return;
+                        len_slot = out;
+                        out += 1;
+                        llen = 0;
+                    } else {
+                        self.buf[out] = b;
+                        out += 1;
+                        llen += 1;
                     }
                 }
+                if (llen == 0) return Error.MalformedName;
+                if (llen > 63) return Error.LabelTooLong;
+                self.buf[len_slot] = @intCast(llen);
+                self.buf[out] = 0;
+                self.pos = out + 1;
+                self.recordWrittenName(start, true);
+                return true;
             }
 
-            var wire: [MAX_NAME_LENGTH]u8 = undefined;
-            var offsets: [128]u8 = undefined;
-            const decoded = try decodePresentationName(name, &wire, &offsets);
-            return self.writeDecodedWire(&wire, &offsets, decoded, true);
-        }
+            fn writeNameSlow(self: *Self, name: []const u8, allow_compress: bool) Error!void {
+                var wire: [MAX_NAME_LENGTH]u8 = undefined;
+                const decoded = try decodePresentationWire(name, &wire);
+                return self.writeDecodedWire(&wire, decoded, allow_compress);
+            }
 
-        /// 写入完整展开、不压缩的域名（用于 SRV target、DNAME target、SVCB/HTTPS TargetName、
-        /// RRSIG signer、NSEC next_domain 等 RFC 规定不得压缩的域名字段）。
-        /// 展开写出后统一按线格式后缀登记到压缩表（含转义域名），供后续胶水记录或后续 owner 压缩复用。
-        fn writeNameRaw(self: *Builder, name: []const u8) !void {
-            if (name.len == 0 or mem.eql(u8, name, ".")) {
+            /// 写入域名，支持压缩指针（基于线格式后缀统一支持普通名与 RFC 1035 §5.1 转义名压缩）。
+            inline fn writeName(self: *Self, name: []const u8) !void {
+                if (name.len == 0 or (name.len == 1 and name[0] == '.')) {
+                    try self.ensureCapacity(1);
+                    self.buf[self.pos] = 0;
+                    self.pos += 1;
+                    return;
+                }
+
+                // 同名 RRset / QNAME 快路径：直接与已写出的线格式名比对，零解码零栈缓冲直发 2 字节指针。
+                if (self.last_wire_clean and self.last_wire_pos != 0 and self.matchesCleanWireAt(self.last_wire_pos, name)) {
+                    return self.emitPointer(self.last_wire_pos);
+                }
+                if (self.first_wire_clean and self.first_unindexed_pos != 0 and
+                    self.first_unindexed_pos != self.last_wire_pos and
+                    self.matchesCleanWireAt(self.first_unindexed_pos, name))
+                {
+                    const target = self.first_unindexed_pos;
+                    try self.emitPointer(target);
+                    self.last_wire_pos = target;
+                    self.last_wire_clean = true;
+                    return;
+                }
+
+                if (max_compression == 0 or (self.compression_count == 0 and self.first_unindexed_pos == 0)) {
+                    if (try self.tryWriteDirectPlainName(name)) return;
+                }
+
+                return self.writeNameSlow(name, true);
+            }
+
+            /// 写入完整展开、不压缩的域名（用于 SRV target、DNAME target、SVCB/HTTPS TargetName、
+            /// RRSIG signer、NSEC next_domain 等 RFC 规定不得压缩的域名字段）。
+            fn writeNameRaw(self: *Self, name: []const u8) !void {
+                if (name.len == 0 or (name.len == 1 and name[0] == '.')) {
+                    try self.ensureCapacity(1);
+                    self.buf[self.pos] = 0;
+                    self.pos += 1;
+                    return;
+                }
+                if (max_compression == 0 or (self.compression_count == 0 and self.first_unindexed_pos == 0)) {
+                    if (try self.tryWriteDirectPlainName(name)) return;
+                }
+                return self.writeNameSlow(name, false);
+            }
+
+            fn writeU8(self: *Self, val: u8) !void {
                 try self.ensureCapacity(1);
-                self.buf[self.pos] = 0;
+                self.buf[self.pos] = val;
                 self.pos += 1;
-                return;
             }
-            var wire: [MAX_NAME_LENGTH]u8 = undefined;
-            var offsets: [128]u8 = undefined;
-            const decoded = try decodePresentationName(name, &wire, &offsets);
-            return self.writeDecodedWire(&wire, &offsets, decoded, false);
-        }
 
-        fn writeU8(self: *Builder, val: u8) !void {
-            try self.ensureCapacity(1);
-            self.buf[self.pos] = val;
-            self.pos += 1;
-        }
-
-        fn writeU16(self: *Builder, val: u16) !void {
-            try self.ensureCapacity(2);
-            mem.writeInt(u16, self.buf[self.pos..][0..2], val, .big);
-            self.pos += 2;
-        }
-
-        fn writeU32(self: *Builder, val: u32) !void {
-            try self.ensureCapacity(4);
-            mem.writeInt(u32, self.buf[self.pos..][0..4], val, .big);
-            self.pos += 4;
-        }
-
-        fn encodeFinalFrame(self: *Builder, header: Header) []u8 {
-            const h_bytes = header.encode();
-            @memcpy(self.buf[0..12], &h_bytes);
-            if (self.prefix_len == 2) {
-                mem.writeInt(u16, self.dest[0..2], @intCast(self.pos), .big);
-                return self.dest[0 .. 2 + self.pos];
+            fn writeU16(self: *Self, val: u16) !void {
+                try self.ensureCapacity(2);
+                mem.writeInt(u16, self.buf[self.pos..][0..2], val, .big);
+                self.pos += 2;
             }
-            return self.buf[0..self.pos];
-        }
 
-        /// 收尾：若存在 `setEdns` 预留的 OPT 记录则自动落盘到附加区末尾，并自动回填四个分区计数。
-        /// 若由 `initTcp` 创建，一并回填 2 字节大端长度前缀并返回含前缀的完整 TCP 帧。
-        pub fn finish(self: *Builder, header: Header) []u8 {
-            _ = self.flushReservedEdns();
-            var h = header;
-            h.qdcount = self.qd;
-            h.ancount = self.an;
-            h.nscount = self.ns;
-            h.arcount = self.ar;
-            return self.encodeFinalFrame(h);
-        }
+            fn writeU32(self: *Self, val: u32) !void {
+                try self.ensureCapacity(4);
+                mem.writeInt(u32, self.buf[self.pos..][0..4], val, .big);
+                self.pos += 4;
+            }
 
-        /// 收尾但使用调用方 header 的计数；若此前通过 `setEdns` 预留了未落盘的 OPT，
-        /// 落盘该条 OPT 时同步将 `header.arcount` 加 1 以免产生未计数的 `TrailingBytes`。
-        pub fn finishRaw(self: *Builder, header: Header) []u8 {
-            const flushed_opt = self.flushReservedEdns();
-            var h = header;
-            if (flushed_opt) h.arcount +|= 1;
-            return self.encodeFinalFrame(h);
-        }
+            fn encodeFinalFrame(self: *Self, header: Header) []u8 {
+                const h_bytes = header.encode();
+                @memcpy(self.buf[0..12], &h_bytes);
+                if (self.prefix_len == 2) {
+                    mem.writeInt(u16, self.dest[0..2], @intCast(self.pos), .big);
+                    return self.dest[0 .. 2 + self.pos];
+                }
+                return self.buf[0..self.pos];
+            }
 
-        /// TCP 收尾：写入 2 字节大端长度前缀（RFC 1035 4.2.2），返回含前缀的完整帧。
-        /// 必须由 initTcp 创建（UDP 构造器误调返回 `Error.InvalidRecordOrder`）。计数同样自动回填。
-        pub fn finishTcp(self: *Builder, header: Header) Error![]u8 {
-            if (self.prefix_len != 2) return Error.InvalidRecordOrder;
-            return self.finish(header);
-        }
-    };
+            pub fn finish(self: *Self, header: Header) []u8 {
+                _ = self.flushReservedEdns();
+                var h = header;
+                h.qdcount = self.qd;
+                h.ancount = self.an;
+                h.nscount = self.ns;
+                h.arcount = self.ar;
+                return self.encodeFinalFrame(h);
+            }
+
+            pub fn finishRaw(self: *Self, header: Header) []u8 {
+                const flushed_opt = self.flushReservedEdns();
+                var h = header;
+                if (flushed_opt) h.arcount +|= 1;
+                return self.encodeFinalFrame(h);
+            }
+
+            pub fn finishTcp(self: *Self, header: Header) Error![]u8 {
+                if (self.prefix_len != 2) return Error.InvalidRecordOrder;
+                return self.finish(header);
+            }
+        };
+    }
 };
 
 test "Message.Builder caps effective buffer at 65535 even with larger dest" {
@@ -3661,4 +3838,116 @@ test "RFC 2136 UPDATE packet parsing with parseUpdateRData vs normal parseRData 
     try secs.skipAdditionals();
     try secs.expectEnd();
     try std.testing.expectEqual(@as(u16, 1232), secs.edns().?.udp_payload_size);
+}
+
+test "CompactBuilder and in-place XDP rewrite preserve compression and EDNS slices" {
+    try std.testing.expect(@sizeOf(Message.CompactBuilder) <= 64);
+
+    // 构造带 EDNS ECS + Client/Server Cookie 的查询，并在同一缓冲区原地改写为含 2 条 A 记录的响应
+    var pkt: [128]u8 = undefined;
+    const query_len = blk: {
+        var qb = try Message.CompactBuilder.init(&pkt);
+        try qb.addQuestion("www.example.com", .A, 1);
+        try qb.setEdns(.{
+            .udp_payload_size = 1232,
+            .ecs = .{ .family = 1, .source_prefix = 24, .scope_prefix = 0, .address = &[_]u8{ 198, 51, 100 } },
+            .cookie = .{ .client = .{ 1, 2, 3, 4, 5, 6, 7, 8 }, .server = "SRV12345" },
+        });
+        break :blk qb.finish(.{ .id = 0x4242, .rd = 1 }).len;
+    };
+
+    const query_view = pkt[0..query_len];
+    const req = try Message.parse(query_view);
+    var secs = req.sections();
+    const q = (try secs.nextQuestion()).?;
+    try secs.skipAnswers();
+    try secs.skipAuthorities();
+    try secs.skipAdditionals();
+    try secs.expectEnd();
+    const req_edns = secs.edns().?;
+
+    // 原地缓冲区大小刻意设为 query_len + 32，使 setEdns 尾部预留区与原请求 OPT 载荷发生重叠
+    var rb = try Message.CompactBuilder.init(pkt[0 .. query_len + 32]);
+    var reply_edns = req_edns;
+    reply_edns.ecs.?.scope_prefix = 24;
+    try rb.setEdns(reply_edns);
+    try rb.addQuestionFrom(query_view, q);
+    try rb.addARecord("www.example.com", 60, .{ 93, 184, 216, 34 });
+    try rb.addARecord("www.example.com.", 60, .{ 93, 184, 216, 35 });
+    const resp = rb.finish(.{ .id = req.header.id, .rd = req.header.rd, .qr = 1, .aa = 1 });
+
+    // 12(hdr) + 17(qname)+4 + 2*(2(ptr)+10+4) + 42(opt) = 107 字节（两条 A 均压缩为 0xC00C）
+    try std.testing.expectEqual(@as(usize, 107), resp.len);
+    const parsed_resp = try Message.parse(resp);
+    try std.testing.expectEqual(@as(u16, 2), parsed_resp.header.ancount);
+    const out_edns = (try parsed_resp.findEdns()).?;
+    try std.testing.expectEqual(@as(u8, 24), out_edns.ecs.?.scope_prefix);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 198, 51, 100 }, out_edns.ecs.?.address);
+    try std.testing.expectEqualStrings("SRV12345", out_edns.cookie.?.server);
+
+    // 偏移 256 处的后缀使压缩指针编码为 0xC1 0x00（末字节恰好为 0x00），addQuestionFrom 不得误判为未压缩根结尾
+    var ptr_msg: [320]u8 = @splat(0);
+    ptr_msg[0..12].* = Header.encode(.{ .id = 0x77, .qdcount = 3 });
+    var off: usize = 12;
+    for (0..3) |_| {
+        ptr_msg[off] = 63;
+        @memset(ptr_msg[off + 1 ..][0..63], 'x');
+        off += 64;
+    }
+    ptr_msg[off] = 33;
+    @memset(ptr_msg[off + 1 ..][0..33], 'y');
+    off += 34;
+    ptr_msg[off] = 0;
+    off += 1;
+    mem.writeInt(u16, ptr_msg[off..][0..2], @backingInt(Type.TXT), .big);
+    mem.writeInt(u16, ptr_msg[off + 2 ..][0..2], 1, .big);
+    off += 4;
+    ptr_msg[off] = 12;
+    @memset(ptr_msg[off + 1 ..][0..12], 'z');
+    off += 13;
+    try std.testing.expectEqual(@as(usize, 256), off);
+    const suffix = "\x07example\x03com\x00";
+    @memcpy(ptr_msg[off..][0..suffix.len], suffix);
+    off += suffix.len;
+    mem.writeInt(u16, ptr_msg[off..][0..2], @backingInt(Type.TXT), .big);
+    mem.writeInt(u16, ptr_msg[off + 2 ..][0..2], 1, .big);
+    off += 4;
+    @memcpy(ptr_msg[off..][0..6], "\x03www\xc1\x00");
+    off += 6;
+    mem.writeInt(u16, ptr_msg[off..][0..2], @backingInt(Type.A), .big);
+    mem.writeInt(u16, ptr_msg[off + 2 ..][0..2], 1, .big);
+    off += 4;
+
+    var mp = Parser.init(ptr_msg[0..off]);
+    _ = (try mp.nextQuestion()).?;
+    _ = (try mp.nextQuestion()).?;
+    const q2 = (try mp.nextQuestion()).?;
+    try std.testing.expectEqual(@as(u8, 0), ptr_msg[q2.qname_end_pos - 1]);
+
+    var out_c100: [128]u8 = undefined;
+    var cb = try Message.CompactBuilder.init(&out_c100);
+    try cb.addQuestionFrom(ptr_msg[0..off], q2);
+    try cb.addARecord("www.example.com", 60, .{ 1, 1, 1, 1 });
+    const c100_pkt = cb.finish(.{ .id = 0x77, .qr = 1 });
+    var check_mp = Parser.init(c100_pkt);
+    const echoed_q = (try check_mp.nextQuestion()).?;
+    try std.testing.expect(try check_mp.nameEqualsAt(echoed_q.name_pos, "www.example.com"));
+
+    // 重叠滑动缓冲区（如原地前置 2 字节 TCP 长度头）：d_addr > s_addr 时不得踩坏 QNAME
+    var overlap_buf: [96]u8 = undefined;
+    const udp_q_len = blk2: {
+        var ub = try Message.CompactBuilder.init(&overlap_buf);
+        try ub.addQuestion("ns1.example.org", .AAAA, 1);
+        break :blk2 ub.finish(.{ .id = 0x99 }).len;
+    };
+    const udp_parsed = try Message.parse(overlap_buf[0..udp_q_len]);
+    var udp_mp = Parser.init(udp_parsed.buffer);
+    const udp_q = (try udp_mp.nextQuestion()).?;
+    var tcp_b = try Message.CompactBuilder.initTcp(&overlap_buf);
+    try tcp_b.addQuestionFrom(overlap_buf[0..udp_q_len], udp_q);
+    const tcp_framed = tcp_b.finish(.{ .id = 0x99, .qr = 1 });
+    const tcp_msg = try Message.parseTcp(tcp_framed);
+    var tcp_mp = Parser.init(tcp_msg.buffer);
+    const tcp_q = (try tcp_mp.nextQuestion()).?;
+    try std.testing.expect(try tcp_mp.nameEqualsAt(tcp_q.name_pos, "ns1.example.org"));
 }

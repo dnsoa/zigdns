@@ -209,6 +209,19 @@ test "fuzz name presentation round-trip (formatDnsName -> Builder -> nameEqualsA
             var round_buf: [1024]u8 = undefined;
             const round_pres = try parser.formatNameAt(q.name_pos, &round_buf);
             try std.testing.expectEqualStrings(pres, round_pres);
+
+            var compact_buf: [512]u8 = undefined;
+            var compact = try Message.CompactBuilder.init(&compact_buf);
+            try compact.addQuestionFrom(pkt, q);
+            try compact.addARecord(pres, 60, .{ 127, 0, 0, 1 });
+            const compact_pkt = compact.finish(.{ .id = 2, .qr = 1 });
+            const parsed_compact = try Message.parse(compact_pkt);
+            var secs = parsed_compact.sections();
+            const cq = (try secs.nextQuestion()).?;
+            try std.testing.expect(try secs.parser.nameEqualsAt(cq.name_pos, pres));
+            const ans = (try secs.nextAnswer()).?;
+            try std.testing.expect(try secs.parser.nameEqualsAt(ans.name_pos, pres));
+            try secs.expectEnd();
         }
     };
     try std.testing.fuzz({}, F.one, .{});

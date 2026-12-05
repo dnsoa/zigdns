@@ -29,8 +29,6 @@ pub fn validateMessageOffset(msg: []const u8, offset: usize) Error!void {
 pub const NameCursor = struct {
     buffer: []const u8,
     pos: usize,
-    total: usize = 0,
-    jumps: usize = 0,
     /// 当前正在展开的名字/后缀起始偏移；压缩指针必须满足 `target < origin`（RFC 1035 §4.1.4）。
     origin: usize = 0,
     /// 压缩指针目标的最小合法偏移，见 `MESSAGE_POINTER_FLOOR`。
@@ -39,6 +37,8 @@ pub const NameCursor = struct {
     wire_limit: usize = 0,
     /// 线格式结束偏移：未压缩名为根 0x00 之后；压缩名为首个指针 2 字节之后。
     wire_end: usize = 0,
+    total: u8 = 0,
+    jumps: u8 = 0,
     has_wire_limit: bool = false,
     has_wire_end: bool = false,
     /// 是否允许压缩指针（RRSIG signer / NSEC next_domain / SVCB target / DNAME target 设为 false）。
@@ -70,15 +70,21 @@ pub const NameCursor = struct {
     ) Error!(if (skip_all) void else ?[]const u8) {
         if (self.done) return if (skip_all) {} else null;
         if (!self.started) {
-            if (self.pointer_floor >= MESSAGE_POINTER_FLOOR and !self.allow_header_start) {
-                try validateMessageOffset(self.buffer, self.pos);
+            if (self.pointer_floor >= MESSAGE_POINTER_FLOOR) {
+                if (!self.allow_header_start) {
+                    try validateMessageOffset(self.buffer, self.pos);
+                } else {
+                    if (self.buffer.len > 0xFFFF) return error.MessageTooLong;
+                    if (self.pos > self.buffer.len) return error.InvalidOffset;
+                }
             } else if (self.pos > self.buffer.len) {
                 return error.InvalidOffset;
             }
             self.origin = self.pos;
             self.started = true;
         }
-        while (true) {
+        // 显式单计数器上界供 Linux eBPF Verifier 直接证明循环收敛（RFC 上限恒在此之前精确返回）。
+        for (0..MAX_NAME + MAX_POINTER_JUMPS + 1) |_| {
             const bounded_wire = has_limit and !self.has_wire_end;
             const limit = if (bounded_wire) @min(self.wire_limit, self.buffer.len) else self.buffer.len;
             if (self.pos >= limit) {
@@ -125,12 +131,14 @@ pub const NameCursor = struct {
                 return if (bounded_wire) error.InvalidRData else error.PacketTooShort;
             }
 
-            self.total += 1 + len;
-            if (self.total + 1 > MAX_NAME) return error.NameTooLong;
+            const next_total = @as(usize, self.total) + 1 + len;
+            if (next_total + 1 > MAX_NAME) return error.NameTooLong;
+            self.total = @intCast(next_total);
 
             self.pos = start + len;
             if (!skip_all) return self.buffer[start .. start + len];
         }
+        return error.MalformedName;
     }
 
     /// 推进到下一个标签，返回其字节切片；遇结束符返回 null（熔断幂等）。
@@ -174,6 +182,23 @@ pub fn decodePresentationName(
     wire: *[MAX_NAME]u8,
     offsets: *[128]u8,
 ) Error!DecodedPresentationName {
+    return decodePresentationCore(true, name, wire, offsets);
+}
+
+/// 同 `decodePresentationName`，但不记录标签偏移数组（线格式长度字节本身可前向步进，省去 128B 栈分配）。
+pub fn decodePresentationWire(
+    name: []const u8,
+    wire: *[MAX_NAME]u8,
+) Error!DecodedPresentationName {
+    return decodePresentationCore(false, name, wire, {});
+}
+
+fn decodePresentationCore(
+    comptime track_offsets: bool,
+    name: []const u8,
+    wire: *[MAX_NAME]u8,
+    offsets: if (track_offsets) *[128]u8 else void,
+) Error!DecodedPresentationName {
     if (name.len == 0 or mem.eql(u8, name, ".")) {
         wire[0] = 0;
         return .{ .wire_len = 1, .n_labels = 0 };
@@ -193,7 +218,7 @@ pub fn decodePresentationName(
                 if (llen == 0) return Error.MalformedName;
                 if (llen > MAX_LABEL) return Error.LabelTooLong;
                 if (wpos + 1 + llen + 1 > MAX_NAME) return Error.NameTooLong;
-                offsets[n_labels] = @intCast(wpos);
+                if (track_offsets) offsets[n_labels] = @intCast(wpos);
                 n_labels += 1;
                 wire[wpos] = @intCast(llen);
                 @memcpy(wire[wpos + 1 ..][0..llen], s[label_start..idx]);
@@ -206,7 +231,7 @@ pub fn decodePresentationName(
         if (llen == 0) return Error.MalformedName;
         if (llen > MAX_LABEL) return Error.LabelTooLong;
         if (wpos + 1 + llen + 1 > MAX_NAME) return Error.NameTooLong;
-        offsets[n_labels] = @intCast(wpos);
+        if (track_offsets) offsets[n_labels] = @intCast(wpos);
         n_labels += 1;
         wire[wpos] = @intCast(llen);
         @memcpy(wire[wpos + 1 ..][0..llen], s[label_start..]);
@@ -264,7 +289,7 @@ pub fn decodePresentationName(
         }
 
         if (llen == 0) return Error.MalformedName;
-        offsets[n_labels] = @intCast(len_pos);
+        if (track_offsets) offsets[n_labels] = @intCast(len_pos);
         n_labels += 1;
         wire[len_pos] = @intCast(llen);
     }
@@ -391,55 +416,89 @@ pub fn canonicalCompare(a: []const u8, b: []const u8) std.math.Order {
     }
 }
 
-const PackedLabels = struct {
-    // 合法线格式域名总长 ≤255（含根与至少 1 个长度字节），故纯标签内容总长恒 ≤253、标签数 ≤127。
-    // 注意：不能用 u8 直接索引原报文缓冲区（报文中名字起始偏移常 ≥256），紧凑拷入 253B 局部缓冲后
-    // 结束偏移恒 ≤253，既把双侧总栈占用从 2KB 压到 ~762B，又支持任意大小报文偏移。
-    chars: [253]u8 = undefined,
-    ends: [128]u8 = undefined,
-    count: u8 = 0,
+const WIRE_LABEL_WIN = 16;
 
-    fn unpack(buf: []const u8, off: usize, pointer_floor: usize) Error!PackedLabels {
-        var out = PackedLabels{};
-        var cur = NameCursor{ .buffer = buf, .pos = off, .pointer_floor = pointer_floor };
-        var cpos: usize = 0;
-        var n: usize = 0;
-        while (try cur.next()) |lbl| {
-            @memcpy(out.chars[cpos..][0..lbl.len], lbl);
-            cpos += lbl.len;
-            out.ends[n] = @intCast(cpos);
-            n += 1;
+fn countWireLabels(buf: []const u8, off: usize, pointer_floor: usize, allow_header_start: bool) Error!usize {
+    var cur = NameCursor{
+        .buffer = buf,
+        .pos = off,
+        .pointer_floor = pointer_floor,
+        .allow_header_start = allow_header_start,
+    };
+    var n: usize = 0;
+    while (try cur.next()) |_| n += 1;
+    return n;
+}
+
+inline fn fillWireLabelWindow(
+    buf: []const u8,
+    off: usize,
+    pointer_floor: usize,
+    allow_header_start: bool,
+    win_start: usize,
+    win_len: usize,
+    out_starts: *[WIRE_LABEL_WIN]u32,
+) void {
+    var cur = NameCursor{
+        .buffer = buf,
+        .pos = off,
+        .pointer_floor = pointer_floor,
+        .allow_header_start = allow_header_start,
+    };
+    var idx: usize = 0;
+    while (idx < win_start + win_len) : (idx += 1) {
+        const lbl = (cur.next() catch unreachable).?;
+        if (idx >= win_start) {
+            out_starts[idx - win_start] = @intCast(@intFromPtr(lbl.ptr) - @intFromPtr(buf.ptr));
         }
-        out.count = @intCast(n);
-        return out;
     }
+}
 
-    fn label(self: *const PackedLabels, idx: usize) []const u8 {
-        const start: usize = if (idx == 0) 0 else self.ends[idx - 1];
-        return self.chars[start..self.ends[idx]];
+fn canonicalCompareWireOpts(
+    a_buf: []const u8,
+    a_off: usize,
+    a_allow_header_start: bool,
+    b_buf: []const u8,
+    b_off: usize,
+    b_allow_header_start: bool,
+    pointer_floor: usize,
+) Error!std.math.Order {
+    if (a_buf.len > std.math.maxInt(u32) or b_buf.len > std.math.maxInt(u32)) return error.MessageTooLong;
+    const na = try countWireLabels(a_buf, a_off, pointer_floor, a_allow_header_start);
+    const nb = try countWireLabels(b_buf, b_off, pointer_floor, b_allow_header_start);
+    const common = @min(na, nb);
+
+    // 16 槽位滑窗存原缓冲区标签起点（双侧共 128B 栈，零字符拷贝，满足 eBPF 512B 栈上限）。
+    var win_a: [WIRE_LABEL_WIN]u32 = undefined;
+    var win_b: [WIRE_LABEL_WIN]u32 = undefined;
+    var compared: usize = 0;
+    while (compared < common) {
+        const chunk = @min(WIRE_LABEL_WIN, common - compared);
+        fillWireLabelWindow(a_buf, a_off, pointer_floor, a_allow_header_start, na - compared - chunk, chunk, &win_a);
+        fillWireLabelWindow(b_buf, b_off, pointer_floor, b_allow_header_start, nb - compared - chunk, chunk, &win_b);
+        var k = chunk;
+        while (k > 0) {
+            k -= 1;
+            const sa: usize = win_a[k];
+            const sb: usize = win_b[k];
+            const ord = compareLabelCI(a_buf[sa .. sa + a_buf[sa - 1]], b_buf[sb .. sb + b_buf[sb - 1]]);
+            if (ord != .eq) return ord;
+        }
+        compared += chunk;
     }
-};
+    return std.math.order(na, nb);
+}
 
 /// 比较两个线格式域名的 DNSSEC canonical 顺序（RFC 4034 §6.1）。
 /// 跟随压缩指针，无需先格式化为转义字符串，精确处理含 '.' 或任意二进制字节的标签。
-pub fn canonicalCompareWire(
+pub inline fn canonicalCompareWire(
     a_buf: []const u8,
     a_off: usize,
     b_buf: []const u8,
     b_off: usize,
     pointer_floor: usize,
 ) Error!std.math.Order {
-    const pa = try PackedLabels.unpack(a_buf, a_off, pointer_floor);
-    const pb = try PackedLabels.unpack(b_buf, b_off, pointer_floor);
-    const na: usize = pa.count;
-    const nb: usize = pb.count;
-
-    var i: usize = 0;
-    while (i < na and i < nb) : (i += 1) {
-        const ord = compareLabelCI(pa.label(na - 1 - i), pb.label(nb - 1 - i));
-        if (ord != .eq) return ord;
-    }
-    return std.math.order(na, nb);
+    return canonicalCompareWireOpts(a_buf, a_off, false, b_buf, b_off, false, pointer_floor);
 }
 
 /// 零拷贝域名解析器：只负责「逐标签遍历一个域名」，不是报文游标。
@@ -460,7 +519,7 @@ pub const NameIterator = struct {
     pointer_floor: usize = 0,
     cur_pos: usize = 0,
     origin: usize = 0,
-    total: u16 = 0,
+    total: u8 = 0,
     jumps: u8 = 0,
     started: bool = false,
     /// 线格式已在首个压缩指针或根结束符处结束，`pos` 不再随游标推进。
@@ -495,8 +554,8 @@ pub const NameIterator = struct {
         const label = try cur.step(false, true, false);
         self.cur_pos = cur.pos;
         self.origin = cur.origin;
-        self.total = @intCast(cur.total);
-        self.jumps = @intCast(cur.jumps);
+        self.total = cur.total;
+        self.jumps = cur.jumps;
         self.done = cur.done;
         if (!self.wire_done) {
             if (cur.has_wire_end) {
@@ -590,16 +649,17 @@ test "NameIterator empty domain" {
 /// buffer 是一整个 DNS 报文时请用 `formatDnsNameInMessage`，它会一并拒绝指向
 /// header 的压缩指针。
 pub fn formatDnsName(buffer: []const u8, pos: usize, out_buf: []u8) Error![]const u8 {
-    return formatName(NameCursor.init(buffer, pos), out_buf);
+    var cur = NameCursor.init(buffer, pos);
+    return formatName(&cur, out_buf);
 }
 
 /// 同 `formatDnsName`，但按完整报文语义校验（指针不得指向 12 字节 header）。
 pub fn formatDnsNameInMessage(msg: []const u8, pos: usize, out_buf: []u8) Error![]const u8 {
-    return formatName(NameCursor.initInMessage(msg, pos), out_buf);
+    var cur = NameCursor.initInMessage(msg, pos);
+    return formatName(&cur, out_buf);
 }
 
-fn formatName(cursor: NameCursor, out_buf: []u8) Error![]const u8 {
-    var cur = cursor;
+fn formatName(cur: *NameCursor, out_buf: []u8) Error![]const u8 {
     var write_pos: usize = 0;
     var first_label = true;
     var has_any_label = false;
@@ -658,25 +718,36 @@ fn formatName(cursor: NameCursor, out_buf: []u8) Error![]const u8 {
     return out_buf[0..write_pos];
 }
 
-/// 自包含的域名引用：{完整报文缓冲区, 域名起始偏移}。
-/// 携带完整报文，因此可独立跟随压缩指针解析，无需指针算术或调用方隐式不变量。
+/// 自包含的域名引用：{完整报文或独立 RDATA 缓冲区, 域名起始偏移}。
+/// 携带原缓冲区，因此可独立跟随压缩指针解析，无需指针算术或调用方隐式不变量。
 /// RData 中的域名字段即为此类型。
 pub const Name = struct {
-    /// 完整 DNS 报文缓冲区（压缩指针可指向其中任意更早位置）
+    /// 完整 DNS 报文缓冲区（或 `allow_header_start = true` 时的独立 RDATA 切片）
     buffer: []const u8,
-    /// 域名在报文中的起始偏移
+    /// 域名在缓冲区中的起始偏移
     offset: usize,
+    /// 供 `RData.parse` 在独立裸 RDATA 切片（`rdata_offset < 12`）上构造的 `Name` 使用；仍禁止压缩指针指向 `<12`。
+    allow_header_start: bool = false,
 
     /// 解析为 RFC 1035 §5.1 表示格式写入 out_buf（跟随压缩指针，带循环检测）。
     /// 返回指向 out_buf 的切片。
-    /// `buffer` 按定义是完整报文，故指向 header 的压缩指针会被拒绝。
     pub fn str(self: Name, out_buf: []u8) Error![]const u8 {
-        return formatDnsNameInMessage(self.buffer, self.offset, out_buf);
+        var cur = NameCursor.initInMessage(self.buffer, self.offset);
+        cur.allow_header_start = self.allow_header_start;
+        return formatName(&cur, out_buf);
     }
 
     /// 按完整报文语义零拷贝比较两个 Name 的 DNSSEC canonical 顺序（RFC 4034 §6.1）。
     pub fn canonicalCompare(self: Name, other: Name) Error!std.math.Order {
-        return canonicalCompareWire(self.buffer, self.offset, other.buffer, other.offset, MESSAGE_POINTER_FLOOR);
+        return canonicalCompareWireOpts(
+            self.buffer,
+            self.offset,
+            self.allow_header_start,
+            other.buffer,
+            other.offset,
+            other.allow_header_start,
+            MESSAGE_POINTER_FLOOR,
+        );
     }
 };
 
@@ -1151,4 +1222,30 @@ test "NameCursor and skipName report MalformedName for reserved label types (0x4
     var offsets: [128]u8 = undefined;
     const long_label: [68]u8 = @as([64]u8, @splat('a')) ++ ".com".*;
     try std.testing.expectError(error.LabelTooLong, decodePresentationName(&long_label, &wire, &offsets));
+}
+
+test "canonicalCompareWire handles multi-window deep label chains (>16 labels)" {
+    var a_wire: [128]u8 = undefined;
+    var b_wire: [128]u8 = undefined;
+    var pos: usize = 0;
+    // 构造 34 层单字节标签（如 IPv6 ip6.arpa 深度）：仅最左标签不同
+    a_wire[pos] = 1;
+    a_wire[pos + 1] = 'z';
+    b_wire[pos] = 1;
+    b_wire[pos + 1] = 'a';
+    pos += 2;
+    for (0..33) |i| {
+        a_wire[pos] = 1;
+        a_wire[pos + 1] = @intCast('0' + (i % 10));
+        b_wire[pos] = 1;
+        b_wire[pos + 1] = @intCast('0' + (i % 10));
+        pos += 2;
+    }
+    a_wire[pos] = 0;
+    b_wire[pos] = 0;
+    pos += 1;
+
+    try std.testing.expectEqual(std.math.Order.gt, try canonicalCompareWire(a_wire[0..pos], 0, b_wire[0..pos], 0, 0));
+    try std.testing.expectEqual(std.math.Order.lt, try canonicalCompareWire(b_wire[0..pos], 0, a_wire[0..pos], 0, 0));
+    try std.testing.expectEqual(std.math.Order.eq, try canonicalCompareWire(a_wire[0..pos], 0, a_wire[0..pos], 0, 0));
 }

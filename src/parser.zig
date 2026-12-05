@@ -16,7 +16,6 @@ const RData = @import("rdata.zig").RData;
 const NameCursor = @import("name.zig").NameCursor;
 const skipNameAt = @import("name.zig").skipName;
 const formatDnsNameInMessage = @import("name.zig").formatDnsNameInMessage;
-const decodePresentationName = @import("name.zig").decodePresentationName;
 const validateMessageOffset = @import("name.zig").validateMessageOffset;
 const POINTER_FLOOR = @import("name.zig").MESSAGE_POINTER_FLOOR;
 const Error = @import("errors.zig").Error;
@@ -302,7 +301,11 @@ pub const MessageParser = struct {
 
         const name_pos = self.pos;
         errdefer self.pos = name_pos;
-        try self.skipName();
+        if (name_pos >= POINTER_FLOOR and self.buffer[name_pos] == 0) {
+            self.pos = name_pos + 1;
+        } else {
+            try self.skipName();
+        }
         const end_name = self.pos;
 
         if (self.pos + 10 > self.buffer.len) return error.PacketTooShort;
@@ -476,82 +479,91 @@ pub const MessageParser = struct {
 
         var cur = NameCursor.initInMessage(self.buffer, offset);
 
-        // 快路径：expected 不含反斜杠转义
-        if (mem.indexOfScalar(u8, expected, '\\') == null) {
-            if (expected.len == 0 or mem.eql(u8, expected, ".")) {
-                if ((try cur.next()) == null) return true;
-                while (try cur.next()) |_| {}
-                return false;
-            }
-            const want = if (expected.len > 1 and expected[expected.len - 1] == '.')
-                expected[0 .. expected.len - 1]
-            else
-                expected;
-            if (want.len == 0 or want[0] == '.' or want[want.len - 1] == '.') {
-                while (try cur.next()) |_| {}
-                return false;
+        mismatch: {
+            if (mem.indexOfScalar(u8, expected, '\\') == null) {
+                if (expected.len == 0 or mem.eql(u8, expected, ".")) {
+                    if ((try cur.next()) == null) return true;
+                    break :mismatch;
+                }
+                const want = if (expected.len > 1 and expected[expected.len - 1] == '.')
+                    expected[0 .. expected.len - 1]
+                else
+                    expected;
+                if (want.len == 0 or want[0] == '.' or want[want.len - 1] == '.') break :mismatch;
+
+                var expected_pos: usize = 0;
+                var first_label = true;
+
+                while (try cur.next()) |label| {
+                    if (!first_label) {
+                        if (expected_pos >= want.len or want[expected_pos] != '.') break :mismatch;
+                        expected_pos += 1;
+                    }
+                    first_label = false;
+
+                    if (expected_pos + label.len > want.len) break :mismatch;
+                    for (label, want[expected_pos .. expected_pos + label.len]) |lb, wb| {
+                        if (wb == '.' or std.ascii.toLower(lb) != std.ascii.toLower(wb)) break :mismatch;
+                    }
+                    expected_pos += label.len;
+                }
+
+                return expected_pos == want.len;
             }
 
-            var expected_pos: usize = 0;
-            var first_label = true;
-
+            // 转义路径（RFC 1035 §5.1）：逐字节流式解码比对，零栈数组分配。
+            var i: usize = 0;
+            var more_labels = true;
             while (try cur.next()) |label| {
-                if (!first_label) {
-                    if (expected_pos >= want.len or want[expected_pos] != '.') {
-                        while (try cur.next()) |_| {}
-                        return false;
-                    }
-                    expected_pos += 1;
+                if (!more_labels or i >= expected.len) break :mismatch;
+                for (label) |lb| {
+                    if (i >= expected.len or expected[i] == '.') break :mismatch;
+                    const wb: u8 = blk: {
+                        if (expected[i] == '\\') {
+                            i += 1;
+                            if (i >= expected.len) break :mismatch;
+                            if (std.ascii.isDigit(expected[i])) {
+                                if (i + 3 > expected.len or !std.ascii.isDigit(expected[i + 1]) or !std.ascii.isDigit(expected[i + 2])) {
+                                    break :mismatch;
+                                }
+                                const val: u16 = (@as(u16, expected[i] - '0') * 100) +
+                                    (@as(u16, expected[i + 1] - '0') * 10) +
+                                    (expected[i + 2] - '0');
+                                if (val > 255) break :mismatch;
+                                i += 3;
+                                break :blk @intCast(val);
+                            }
+                            const esc = expected[i];
+                            i += 1;
+                            break :blk esc;
+                        }
+                        const plain = expected[i];
+                        i += 1;
+                        break :blk plain;
+                    };
+                    if (std.ascii.toLower(lb) != std.ascii.toLower(wb)) break :mismatch;
                 }
-                first_label = false;
-
-                if (expected_pos + label.len > want.len) {
-                    while (try cur.next()) |_| {}
-                    return false;
+                if (i == expected.len) {
+                    more_labels = false;
+                } else if (expected[i] == '.') {
+                    i += 1;
+                    if (i == expected.len) more_labels = false;
+                } else {
+                    break :mismatch;
                 }
-                // RFC 1035 §2.3.3 / RFC 4343: 域名比较对 ASCII 大小写不敏感；
-                // 同时禁止线格式单标签内的 '.' 跨越 want 的标签分隔点。
-                for (label, want[expected_pos .. expected_pos + label.len]) |lb, wb| {
-                    if (wb == '.' or std.ascii.toLower(lb) != std.ascii.toLower(wb)) {
-                        while (try cur.next()) |_| {}
-                        return false;
-                    }
-                }
-                expected_pos += label.len;
             }
-
-            return expected_pos == want.len;
+            return !more_labels;
         }
 
-        // 转义路径（RFC 1035 §5.1）：解码 expected 中的 `\.` / `\\` / `\DDD` 后逐标签比较
-        var exp_wire: [255]u8 = undefined;
-        var exp_off: [128]u8 = undefined;
-        const decoded = decodePresentationName(expected, &exp_wire, &exp_off) catch {
-            while (try cur.next()) |_| {}
-            return false;
-        };
-
-        var idx: usize = 0;
-        while (try cur.next()) |label| : (idx += 1) {
-            if (idx >= decoded.n_labels) {
-                while (try cur.next()) |_| {}
-                return false;
-            }
-            const off = exp_off[idx];
-            const want_label = exp_wire[off + 1 ..][0..exp_wire[off]];
-            if (!std.ascii.eqlIgnoreCase(label, want_label)) {
-                while (try cur.next()) |_| {}
-                return false;
-            }
-        }
-        return idx == decoded.n_labels;
+        try cur.step(false, true, true);
+        return false;
     }
 
     /// Format a DNS name at a specific offset in the packet.
     /// Follows compression pointers and returns dotted format.
     /// 委托给 name.zig 的 `formatDnsNameInMessage`（基于统一的 `NameCursor`，
     /// 按完整报文语义拒绝指向 header 的压缩指针），保留入口 InvalidOffset 语义。
-    pub fn formatNameAt(self: *const MessageParser, offset: usize, out_buf: []u8) Error![]const u8 {
+    pub inline fn formatNameAt(self: *const MessageParser, offset: usize, out_buf: []u8) Error![]const u8 {
         try validateMessageOffset(self.buffer, offset);
         return formatDnsNameInMessage(self.buffer, offset, out_buf);
     }
@@ -563,7 +575,7 @@ pub const MessageParser = struct {
     /// - OPT（类型 41）不是普通 RR：返回 `error.UseEdns`，分流到 `findEdns` / `Edns.fromOpt`。
     /// - 保留类 `0` / `65535` 与伪类 `ANY(255)` / `NONE(254)`（RFC 6895 §3.2）不承载常规数据 RDATA：返回 `error.InvalidClass`。
     /// - 如需解析 RFC 2136 UPDATE 报文的 PREREQUISITE / UPDATE 分区记录，请显式调用 `parseUpdateRData`。
-    pub fn parseRData(self: *const MessageParser, rr: ResourceRecord) Error!RData {
+    pub inline fn parseRData(self: *const MessageParser, rr: ResourceRecord) Error!RData {
         try self.checkBufferBounds();
         if (rr.rtype == .OPT) return error.UseEdns;
         if (!Class.isDataClass(rr.class)) {
@@ -578,7 +590,7 @@ pub const MessageParser = struct {
     /// 允许伪类 `CLASS.NONE(254)` 与 `CLASS.ANY(255)`（保留类 `0` / `65535` 仍返回 `error.InvalidClass`）：
     /// - 携带具体 RDATA 的记录（常规数据类或 `CLASS.NONE` + 非空 RDATA）返回解析后的 `RData`；
     /// - 空 RDATA 前提或批量删除记录（`CLASS.ANY` 或 `CLASS.NONE` + `rdlength == 0`）返回 `null`。
-    pub fn parseUpdateRData(self: *const MessageParser, rr: ResourceRecord) Error!?RData {
+    pub inline fn parseUpdateRData(self: *const MessageParser, rr: ResourceRecord) Error!?RData {
         try self.checkBufferBounds();
         return RData.parseUpdate(rr.rtype, rr.class, self.buffer, rr.rdata_offset, rr.rdlength);
     }
@@ -1520,4 +1532,18 @@ test "MessageParser.parseUpdateRData supports RFC 2136 NONE/ANY while parseRData
     // 报文长度边界检查与 parseRData 一致
     const short_parser = MessageParser.init("short");
     try std.testing.expectError(error.PacketTooShort, short_parser.parseUpdateRData(prereq_any));
+}
+
+test "MessageParser.nameEqualsAt streaming escape decoder handles trailing dots and invalid escapes" {
+    var pkt: [64]u8 = @splat(0);
+    // 偏移 12: 2 标签 "a.b" + "com"
+    @memcpy(pkt[12..21], "\x03a.b\x03com\x00");
+    const parser = MessageParser.init(pkt[0..21]);
+
+    try std.testing.expect(try parser.nameEqualsAt(12, "a\\.b.com"));
+    try std.testing.expect(try parser.nameEqualsAt(12, "A\\.B.COM."));
+    try std.testing.expect(try parser.nameEqualsAt(12, "\\097\\.b.com."));
+    try std.testing.expect(!(try parser.nameEqualsAt(12, "a\\.b.com..")));
+    try std.testing.expect(!(try parser.nameEqualsAt(12, "a\\.b.\\999")));
+    try std.testing.expect(!(try parser.nameEqualsAt(12, "a\\.b.com.\\999")));
 }
