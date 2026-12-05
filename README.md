@@ -25,7 +25,7 @@ Add zigdns to your project:
 
 ```bash
 # Pin a release tag (recommended)
-zig fetch --save="dns" https://github.com/dnsoa/zigdns/archive/refs/tags/v0.1.0.tar.gz
+zig fetch --save="dns" https://github.com/dnsoa/zigdns/archive/refs/tags/v0.2.0.tar.gz
 
 # Or track the latest development branch
 zig fetch --save="dns" https://github.com/dnsoa/zigdns/archive/refs/heads/main.tar.gz
@@ -417,6 +417,9 @@ pub const Error = error{
 
 ### Breaking Behavior Notes
 
+- **`RData.parse` accepts standalone RDATA slices (v0.2.0)**: `RData.parse(rtype, msg, rdata_offset, rdlength)` now works when `msg` is a bare RDATA slice rather than a full message (`rdata_offset < 12` or `msg.len < 12`); the returned `Name` fields (`CNAME` / `NS` / `PTR` / `MX` / `SOA` / `SRV` / `SVCB` / `DNAME` / `RRSIG` / `NSEC` …) carry `allow_header_start`, so `.str()` / `.canonicalCompare()` no longer fail with `InvalidOffset` / `PacketTooShort` on such slices. Compression pointers still may not target offsets `< 12`, and buffers `> 65535` bytes return `error.MessageTooLong` for the no-pointer record types.
+- **`Builder` EDNS encoding rejects overlapping source slices (v0.2.0)**: `setEdns` / `updateEdns` / `addOptRecord` return `error.BufferTooSmall` when `ecs.address`, `cookie.server`, `extra_options` or the preserved `options_raw` TLVs overlap the destination OPT region, instead of silently re-reading partially overwritten bytes. In-place XDP rewrites that only overlap the *query* buffer (not the OPT slot) keep working: `ecs.address` and `cookie.server` are staged before writing.
+- **`Edns.wireLen` / `optionsIterator` take `*const Edns` (v0.2.0)**: both are now pointer receivers; value-typed callers (`edns.wireLen()` on a non-`const` local) keep compiling thanks to Zig's automatic address-of, but passing them as function values (`edns.wireLen`) no longer type-checks.
 - **Forward compression pointers rejected (RFC 1035 §4.1.4)**: Name compression pointers must target a strictly earlier offset (`target < origin`); forward jumps return `error.MalformedName`.
 - **`Builder` initial section is `.question`**: Calling `setSection(.answer)` (or `.authority` / `.additional`) before `addQuestion()` now returns `error.InvalidRecordOrder` (writing a non-OPT RR directly on a fresh builder still auto-advances `.question` → `.answer`).
 - **Implicit section lock after `addOptRecord` / `addOptRecordRaw`**: When called without a prior `setSection(.additional)`, appending further records afterward (e.g., TSIG via `addRecordRaw`) requires calling `try builder.setSection(.additional)` first to confirm Additional-section intent (or prefer `setEdns()`, which reserves `OPT` at the end without changing the active section).
