@@ -448,10 +448,10 @@ zig build example-records   # All record types
 ## Building and Testing
 
 ```bash
-# Run tests (includes bpfel-freestanding compile gate)
+# Run tests (includes bpfel-freestanding ELF stack & external-symbol verification)
 zig build test
 
-# Verify eBPF/XDP freestanding object build standalone
+# Compile bpfel-freestanding object and verify <=512B call-graph stack & zero external symbols
 zig build bpf
 
 # Run benchmarks (ReleaseFast)
@@ -469,8 +469,8 @@ zig test src/rdata.zig
 
 - `Header` - DNS message header (`packed struct(u96)`, host-endian `u16` fields; serialize via `Header.decode` / `Header.encode`)
 - `Message` - Zero-copy UDP / TCP (`parseTcp`, `parseTcpFrame`) message wrapper with `sections()` and `findEdns()`
-- `SectionParser` - Header-bound strict four-section parser with atomic error rollback, `skip*()` helpers, cached `edns()`, `parseRData`, `parseUpdateRData`, and `expectEnd()`
-- `Message.Builder` (`CustomBuilder(128)`) - Zero-allocation UDP / TCP packet builder with full 128-entry suffix compression table (`init`, `initTcp`, `reset`, `setEdns`, `flushEdns`, `addQuestionFrom`)
+- `SectionParser` - Header-bound strict four-section parser with atomic error rollback, `skip*()` helpers, cached `edns()` / `ednsPtr()`, `parseRData`, `parseUpdateRData`, and `expectEnd()`
+- `Message.Builder` (`CustomBuilder(128)`) - Zero-allocation UDP / TCP packet builder with full 128-entry suffix compression table (`init`, `initTcp`, `reset`, `setEdns`, `setEdnsPtr`, `flushEdns`, `addQuestionFrom`)
 - `Message.CompactBuilder` (`CustomBuilder(0)`) - 64-byte stack-resident builder without hash-table storage (still compresses repeated QNAME / last owner via `0xC0XX`), tailored for Linux eBPF/XDP 512-byte stacks
 - `MessageParser` - Low-level incremental packet cursor (`questions`, `resourceRecords`, `consumeEdns`, `findEdns`, `nameEqualsAt`, `formatNameAt`, `parseRData`, `parseUpdateRData`)
 - `Edns` - Unified EDNS(0) parameters for parsing (`fromOpt`, `optionsIterator`) and building (`setEdns`, `addOptRecord`, `preservingOptions`, `withPreservedOptions`)
@@ -481,7 +481,7 @@ zig test src/rdata.zig
 ### Enums & Helpers
 
 - `Type`, `Class`, `Opcode`, `Rcode`, `ExtendedRcode`, `OptionCode`, `SvcParamKey`, `Section`, `Error`
-- `formatDnsName`, `formatDnsNameInMessage`, `DecodedPresentationName`, `decodePresentationName`, `decodePresentationWire`, `skipName`, `validateMessageOffset`
+- `formatDnsName`, `formatDnsNameInMessage`, `DecodedPresentationName`, `decodePresentationName`, `decodePresentationWire`, `decodePresentationSlice`, `skipName`, `validateMessageOffset`
 - `canonicalCompare`, `canonicalCompareWire`, `keyTag`, `serialCompare`, `validateSvcParams`, `validateTypeBitmap`, `parseOptOptions`, `validateOptOptionsForEncode`, `parseECS`, `parseCookie`
 
 ## Performance
@@ -517,9 +517,9 @@ On server fast paths prefer comparing names (`nameEqualsAt`), echoing questions 
 
 ### DPDK / eBPF integration
 
-The library never allocates, emits zero external libc/compiler-rt calls (`__multi3`, `memcpy`)
-on `bpfel-freestanding` (verified in CI via `zig build bpf`), and fits comfortably inside the
-Linux eBPF/XDP 512-byte stack limit:
+The library never allocates, emits zero undefined external symbols (`SHN_UNDEF == 0`, no `__multi3`
+or `memcpy`) on `bpfel-freestanding`, and stays within the Linux eBPF/XDP 512-byte cumulative
+`BPF_PSEUDO_CALL` stack limit — both enforced automatically in CI by `zig build bpf` (`src/bpf_verify.zig`):
 
 ```zig
 // DPDK RX burst: pass the UDP payload slice directly, zero allocation:
@@ -536,7 +536,7 @@ try rb.addARecord("www.example.com", 60, .{ 93, 184, 216, 34 });
 const reply = rb.finish(.{ .id = req.header.id, .rd = req.header.rd, .qr = 1, .aa = 1 });
 ```
 
-For full multi-name suffix compression in eBPF (`Message.Builder`, ~1.15 KB), place the
+For full multi-name suffix compression in eBPF (`Message.Builder`, ~1.06 KB), place the
 `Builder` inside a `BPF_MAP_TYPE_PERCPU_ARRAY` scratch slot and call `builder.reset(buf)` per packet.
 
 Note: parsing assumes a single **contiguous** buffer. For multi-segment (scatter-gather)

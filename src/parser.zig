@@ -9,6 +9,7 @@ const Class = @import("types.zig").Class;
 const parseECS = @import("rdata.zig").parseECS;
 const parseCookie = @import("rdata.zig").parseCookie;
 const parseOptOptions = @import("rdata.zig").parseOptOptions;
+const parseOptOptionsInto = @import("rdata.zig").parseOptOptionsInto;
 const validateOptOptionsForEncode = @import("rdata.zig").validateOptOptionsForEncode;
 const OptOptions = @import("rdata.zig").OptOptions;
 const OptOptionIterator = @import("rdata.zig").OptOptionIterator;
@@ -91,7 +92,7 @@ pub const EdnsParams = struct {
     }
 
     /// 遍历解析所得 OPT 记录中的全部原始 EDNS 选项 TLV（含 EDE/NSID/Padding 及未知选项）。
-    pub fn optionsIterator(self: EdnsParams) OptOptionIterator {
+    pub inline fn optionsIterator(self: *const EdnsParams) OptOptionIterator {
         return .{ .raw = self.options_raw };
     }
 
@@ -162,7 +163,7 @@ pub const EdnsParams = struct {
     }
 
     /// 校验本 Edns 配置并返回编码整条 OPT 记录所需的线格式字节数（11 字节固定头 + RDATA）。
-    pub fn wireLen(self: EdnsParams) Error!usize {
+    pub fn wireLen(self: *const EdnsParams) Error!usize {
         var rdlen: usize = 0;
         if (self.ecs) |ecs| {
             const max_prefix: u8 = switch (ecs.family) {
@@ -218,6 +219,21 @@ pub const EdnsParams = struct {
         if (rr.name_end_pos -| rr.name_pos != 1) return Error.MalformedName;
         const options = try parseOptOptions(rr.rdata);
         return fromOptWithOptions(rr, options);
+    }
+
+    pub inline fn parseOptInto(rr: ResourceRecord, out: *?EdnsParams) Error!void {
+        if (rr.rtype != .OPT) return Error.InvalidType;
+        if (rr.name_end_pos -| rr.name_pos != 1) return Error.MalformedName;
+        out.* = .{
+            .udp_payload_size = rr.class,
+            .extended_rcode = @truncate(rr.ttl >> 24),
+            .version = @truncate(rr.ttl >> 16),
+            .dnssec_ok = (rr.ttl & 0x8000) != 0,
+            .z_flags = @truncate(rr.ttl & 0x7FFF),
+            .options_raw = rr.rdata,
+        };
+        errdefer out.* = null;
+        try parseOptOptionsInto(rr.rdata, &out.*.?.ecs, &out.*.?.cookie);
     }
 };
 
@@ -480,29 +496,38 @@ pub const MessageParser = struct {
         var cur = NameCursor.initInMessage(self.buffer, offset);
 
         mismatch: {
-            if (mem.indexOfScalar(u8, expected, '\\') == null) {
-                if (expected.len == 0 or mem.eql(u8, expected, ".")) {
-                    if ((try cur.next()) == null) return true;
+            fast: {
+                if (expected.len == 0 or (expected.len == 1 and expected[0] == '.')) {
+                    if ((try cur.step(false, true, false)) == null) return true;
                     break :mismatch;
                 }
                 const want = if (expected.len > 1 and expected[expected.len - 1] == '.')
                     expected[0 .. expected.len - 1]
                 else
                     expected;
-                if (want.len == 0 or want[0] == '.' or want[want.len - 1] == '.') break :mismatch;
+                if (want.len == 0 or want[0] == '.') break :mismatch;
+                if (want[want.len - 1] == '.') {
+                    if (want.len >= 2 and want[want.len - 2] == '\\') break :fast;
+                    break :mismatch;
+                }
 
                 var expected_pos: usize = 0;
                 var first_label = true;
 
-                while (try cur.next()) |label| {
+                while (try cur.step(false, true, false)) |label| {
                     if (!first_label) {
-                        if (expected_pos >= want.len or want[expected_pos] != '.') break :mismatch;
+                        if (expected_pos >= want.len) break :mismatch;
+                        if (want[expected_pos] != '.') {
+                            if (want[expected_pos] == '\\') break :fast;
+                            break :mismatch;
+                        }
                         expected_pos += 1;
                     }
                     first_label = false;
 
                     if (expected_pos + label.len > want.len) break :mismatch;
                     for (label, want[expected_pos .. expected_pos + label.len]) |lb, wb| {
+                        if (wb == '\\') break :fast;
                         if (wb == '.' or std.ascii.toLower(lb) != std.ascii.toLower(wb)) break :mismatch;
                     }
                     expected_pos += label.len;
@@ -511,10 +536,11 @@ pub const MessageParser = struct {
                 return expected_pos == want.len;
             }
 
-            // 转义路径（RFC 1035 §5.1）：逐字节流式解码比对，零栈数组分配。
+            // 转义路径（RFC 1035 §5.1）：回绕游标后逐字节流式解码比对，零栈数组分配。
+            cur = NameCursor.initInMessage(self.buffer, offset);
             var i: usize = 0;
             var more_labels = true;
-            while (try cur.next()) |label| {
+            while (try cur.step(false, true, false)) |label| {
                 if (!more_labels or i >= expected.len) break :mismatch;
                 for (label) |lb| {
                     if (i >= expected.len or expected[i] == '.') break :mismatch;

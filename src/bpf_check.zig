@@ -3,26 +3,34 @@
 
 const dns = @import("dns");
 
+comptime {
+    if (@sizeOf(dns.CompactBuilder) > 64) @compileError("CompactBuilder exceeds 64B XDP stack budget");
+    if (@sizeOf(dns.Message.Builder) > 1088) @compileError("Builder exceeds 1088B per-CPU map budget");
+    if (@sizeOf(dns.NameCursor) > 64) @compileError("NameCursor exceeds 64B single cache line budget");
+}
+
 export fn xdp_compact_reply(pkt: [*]u8, pkt_len: usize, max_len: usize, want_ptr: [*]const u8, want_len: usize) usize {
     if (pkt_len > max_len) return 0;
     const query = pkt[0..pkt_len];
     const msg = dns.Message.parse(query) catch return 0;
     if (msg.header.qr != 0 or msg.header.qdcount != 1) return 0;
 
-    var secs = msg.sections();
-    const q = (secs.nextQuestion() catch return 0) orelse return 0;
-    secs.skipAnswers() catch return 0;
-    secs.skipAuthorities() catch return 0;
-    secs.skipAdditionals() catch return 0;
-    secs.expectEnd() catch return 0;
-
-    const matched = secs.nameEqualsAt(q.name_pos, want_ptr[0..want_len]) catch return 0;
-    if (!matched) return 0;
-
     var b = dns.CompactBuilder.init(pkt[0..max_len]) catch return 0;
-    if (secs.edns()) |edns| {
-        b.setEdns(edns) catch return 0;
-    }
+    const q = blk: {
+        var secs = msg.sections();
+        const q = (secs.nextQuestion() catch return 0) orelse return 0;
+        secs.skipAnswers() catch return 0;
+        secs.skipAuthorities() catch return 0;
+        secs.skipAdditionals() catch return 0;
+        secs.expectEnd() catch return 0;
+
+        const matched = secs.nameEqualsAt(q.name_pos, want_ptr[0..want_len]) catch return 0;
+        if (!matched) return 0;
+        if (secs.ednsPtr()) |edns| {
+            b.setEdnsPtr(edns) catch return 0;
+        }
+        break :blk q;
+    };
     b.addQuestionFrom(query, q) catch return 0;
     b.addARecord(want_ptr[0..want_len], 60, .{ 93, 184, 216, 34 }) catch return 0;
     b.addARecord(want_ptr[0..want_len], 60, .{ 93, 184, 216, 35 }) catch return 0;

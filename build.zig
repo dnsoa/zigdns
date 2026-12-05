@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) void {
     const fuzz_step = b.step("fuzz", "Run fuzz tests (append --fuzz to actually fuzz)");
     fuzz_step.dependOn(&run_fuzz_tests.step);
 
-    // === eBPF 交叉编译门禁（校验 512B 栈上限与零不受支持内置符号） ===
+    // === eBPF 交叉编译与 ELF 栈深/外部符号静态校验门禁 ===
     const bpf_target = b.resolveTargetQuery(.{
         .cpu_arch = .bpfel,
         .os_tag = .freestanding,
@@ -61,10 +61,32 @@ pub fn build(b: *std.Build) void {
         .name = "zigdns-bpf-check",
         .root_module = bpf_check_module,
     });
-    _ = bpf_obj.getEmittedBin();
-    test_step.dependOn(&bpf_obj.step);
-    const bpf_step = b.step("bpf", "Verify bpfel-freestanding compilation and 512B stack bounds");
-    bpf_step.dependOn(&bpf_obj.step);
+
+    const bpf_verify_exe = b.addExecutable(.{
+        .name = "bpf-verify",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bpf_verify.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run_bpf_verify = b.addRunArtifact(bpf_verify_exe);
+    run_bpf_verify.addFileArg(bpf_obj.getEmittedBin());
+    run_bpf_verify.expectExitCode(0);
+
+    const bpf_verify_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bpf_verify.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_bpf_verify_tests = b.addRunArtifact(bpf_verify_tests);
+
+    test_step.dependOn(&run_bpf_verify.step);
+    test_step.dependOn(&run_bpf_verify_tests.step);
+    const bpf_step = b.step("bpf", "Compile bpfel-freestanding object and verify <=512B call-graph stack & zero external symbols");
+    bpf_step.dependOn(&run_bpf_verify.step);
 
     // === 性能基准测试 ===
     // 必须为基准单独创建 ReleaseFast 的 dns 模块：公开导出的 dns_module 跟随用户 -Doptimize（默认 Debug），

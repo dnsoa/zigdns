@@ -177,29 +177,54 @@ pub const DecodedPresentationName = struct {
 /// 将点分表示格式域名（RFC 1035 §5.1 / RFC 4343 §2.1）单趟解码并校验为线格式（含末尾 0 根字节）。
 /// 支持 `\.`、`\\` 等单字符转义与 `\DDD`（000..255）十进制字节转义；无反斜杠时走快路径。
 /// `offsets[0..n_labels]` 给出每个标签长度字节在 `wire` 中的偏移。
+pub const CompactDecodedName = struct {
+    wire_len: u8,
+    n_labels: u8,
+};
+
 pub fn decodePresentationName(
     name: []const u8,
     wire: *[MAX_NAME]u8,
     offsets: *[128]u8,
 ) Error!DecodedPresentationName {
-    return decodePresentationCore(true, name, wire, offsets);
+    const res = try decodePresentationCore(true, true, name, wire, offsets);
+    return .{ .wire_len = res.wire_len, .n_labels = res.n_labels };
 }
 
 /// 同 `decodePresentationName`，但不记录标签偏移数组（线格式长度字节本身可前向步进，省去 128B 栈分配）。
-pub fn decodePresentationWire(
+pub inline fn decodePresentationWire(
     name: []const u8,
     wire: *[MAX_NAME]u8,
 ) Error!DecodedPresentationName {
-    return decodePresentationCore(false, name, wire, {});
+    const res = try decodePresentationCore(false, true, name, wire, {});
+    return .{ .wire_len = res.wire_len, .n_labels = res.n_labels };
+}
+
+/// 同 `decodePresentationWire`，返回 2B 寄存器结构（避免 eBPF 调用约定下 >16B `Error!DecodedPresentationName` 产生栈上 `sret` 槽）。
+pub fn decodePresentationCompact(
+    name: []const u8,
+    wire: *[MAX_NAME]u8,
+) Error!CompactDecodedName {
+    return decodePresentationCore(false, true, name, wire, {});
+}
+
+/// 直接向有界目标切片解码表示格式域名（先完整校验语法/标签/总长上限，仅在合法且容量不足时返回 `BufferTooSmall`），零 255B 栈中转。
+pub fn decodePresentationSlice(
+    name: []const u8,
+    dest: []u8,
+) Error!CompactDecodedName {
+    return decodePresentationCore(false, false, name, dest, {});
 }
 
 fn decodePresentationCore(
     comptime track_offsets: bool,
+    comptime fixed_max: bool,
     name: []const u8,
-    wire: *[MAX_NAME]u8,
+    wire: if (fixed_max) *[MAX_NAME]u8 else []u8,
     offsets: if (track_offsets) *[128]u8 else void,
-) Error!DecodedPresentationName {
-    if (name.len == 0 or mem.eql(u8, name, ".")) {
+) Error!CompactDecodedName {
+    if (name.len == 0 or (name.len == 1 and name[0] == '.')) {
+        if (!fixed_max and wire.len < 1) return Error.BufferTooSmall;
         wire[0] = 0;
         return .{ .wire_len = 1, .n_labels = 0 };
     }
@@ -220,8 +245,10 @@ fn decodePresentationCore(
                 if (wpos + 1 + llen + 1 > MAX_NAME) return Error.NameTooLong;
                 if (track_offsets) offsets[n_labels] = @intCast(wpos);
                 n_labels += 1;
-                wire[wpos] = @intCast(llen);
-                @memcpy(wire[wpos + 1 ..][0..llen], s[label_start..idx]);
+                if (fixed_max or wpos + 1 + llen <= wire.len) {
+                    wire[wpos] = @intCast(llen);
+                    @memcpy(wire[wpos + 1 ..][0..llen], s[label_start..idx]);
+                }
                 wpos += 1 + llen;
                 label_start = idx + 1;
             }
@@ -231,13 +258,14 @@ fn decodePresentationCore(
         if (llen == 0) return Error.MalformedName;
         if (llen > MAX_LABEL) return Error.LabelTooLong;
         if (wpos + 1 + llen + 1 > MAX_NAME) return Error.NameTooLong;
+        if (!fixed_max and wpos + 1 + llen + 1 > wire.len) return Error.BufferTooSmall;
         if (track_offsets) offsets[n_labels] = @intCast(wpos);
         n_labels += 1;
         wire[wpos] = @intCast(llen);
         @memcpy(wire[wpos + 1 ..][0..llen], s[label_start..]);
         wpos += 1 + llen;
         wire[wpos] = 0;
-        return .{ .wire_len = wpos + 1, .n_labels = n_labels };
+        return .{ .wire_len = @intCast(wpos + 1), .n_labels = @intCast(n_labels) };
     }
 
     // 转义路径（RFC 1035 §5.1）：逐字符解析 `\.`、`\\`、`\DDD`
@@ -283,7 +311,7 @@ fn decodePresentationCore(
             };
             if (llen >= MAX_LABEL) return Error.LabelTooLong;
             if (wpos >= MAX_NAME - 1) return Error.NameTooLong; // 至少留 1 字节给根 0
-            wire[wpos] = decoded;
+            if (fixed_max or wpos < wire.len) wire[wpos] = decoded;
             wpos += 1;
             llen += 1;
         }
@@ -291,11 +319,12 @@ fn decodePresentationCore(
         if (llen == 0) return Error.MalformedName;
         if (track_offsets) offsets[n_labels] = @intCast(len_pos);
         n_labels += 1;
-        wire[len_pos] = @intCast(llen);
+        if (fixed_max or len_pos < wire.len) wire[len_pos] = @intCast(llen);
     }
 
+    if (!fixed_max and wpos + 1 > wire.len) return Error.BufferTooSmall;
     wire[wpos] = 0;
-    return .{ .wire_len = wpos + 1, .n_labels = n_labels };
+    return .{ .wire_len = @intCast(wpos + 1), .n_labels = @intCast(n_labels) };
 }
 
 fn compareLabelCI(x: []const u8, y: []const u8) std.math.Order {

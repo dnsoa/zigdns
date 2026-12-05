@@ -93,6 +93,11 @@ pub const OptOptions = struct {
 /// - 多条 ECS：本库严格策略直接返回 error.MalformedECS，避免多子网歧义（非 RFC 强制）。
 pub fn parseOptOptions(rdata: []const u8) !OptOptions {
     var out = OptOptions{ .raw = rdata };
+    try parseOptOptionsInto(rdata, &out.ecs, &out.cookie);
+    return out;
+}
+
+pub fn parseOptOptionsInto(rdata: []const u8, out_ecs: *?ECSData, out_cookie: *?CookieData) Error!void {
     var pos: usize = 0;
     while (pos + 4 <= rdata.len) {
         const code = (@as(u16, rdata[pos]) << 8) | rdata[pos + 1];
@@ -104,15 +109,14 @@ pub fn parseOptOptions(rdata: []const u8) !OptOptions {
         pos += len;
 
         if (code == @backingInt(OptionCode.ECS)) {
-            if (out.ecs != null) return error.MalformedECS;
-            out.ecs = try parseECSOption(payload);
+            if (out_ecs.* != null) return error.MalformedECS;
+            out_ecs.* = try parseECSOption(payload);
         } else if (code == @backingInt(OptionCode.COOKIE)) {
-            if (out.cookie == null) out.cookie = try parseCookieOption(payload);
+            if (out_cookie.* == null) out_cookie.* = try parseCookieOption(payload);
         }
     }
     // 残尾字节不足以构成 TLV 头 -> 畸形 OPT，不得当成"无该选项"。
     if (pos != rdata.len) return error.InvalidRData;
-    return out;
 }
 
 pub const OptEncodeValidation = struct {

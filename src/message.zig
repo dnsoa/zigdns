@@ -13,8 +13,9 @@ const RData = @import("rdata.zig").RData;
 const validateSvcParams = @import("rdata.zig").validateSvcParams;
 const validateOptOptionsForEncode = @import("rdata.zig").validateOptOptionsForEncode;
 const NameCursor = @import("name.zig").NameCursor;
-const DecodedPresentationName = @import("name.zig").DecodedPresentationName;
-const decodePresentationWire = @import("name.zig").decodePresentationWire;
+const CompactDecodedName = @import("name.zig").CompactDecodedName;
+const decodePresentationCompact = @import("name.zig").decodePresentationCompact;
+const decodePresentationSlice = @import("name.zig").decodePresentationSlice;
 const MESSAGE_POINTER_FLOOR = @import("name.zig").MESSAGE_POINTER_FLOOR;
 
 /// 压缩表槽位数。NSEC 链、大量胶水记录、ANY 应答很容易写出几十个不同后缀；
@@ -42,7 +43,7 @@ pub const SectionParser = struct {
     ar_rem: u16,
     opt_edns: ?Edns = null,
 
-    pub fn nextQuestion(self: *SectionParser) Error!?Question {
+    pub inline fn nextQuestion(self: *SectionParser) Error!?Question {
         if (self.qd_rem == 0) return null;
         const saved_pos = self.parser.pos;
         errdefer self.parser.pos = saved_pos;
@@ -110,7 +111,7 @@ pub const SectionParser = struct {
             if (rr.name_pos >= self.parser.buffer.len or self.parser.buffer[rr.name_pos] != 0) {
                 return error.MalformedName;
             }
-            self.opt_edns = try Edns.fromOpt(rr);
+            try Edns.parseOptInto(rr, &self.opt_edns);
         }
         self.ar_rem -= 1;
         return rr;
@@ -121,18 +122,23 @@ pub const SectionParser = struct {
         if (self.ar_rem == 0) return;
         const saved_pos = self.parser.pos;
         const saved_ar = self.ar_rem;
-        const saved_opt = self.opt_edns;
+        const had_opt = self.opt_edns != null;
         errdefer {
             self.parser.pos = saved_pos;
             self.ar_rem = saved_ar;
-            self.opt_edns = saved_opt;
+            if (!had_opt) self.opt_edns = null;
         }
         while (try self.nextAdditional()) |_| {}
     }
 
     /// 返回附加区消费过程中已解析缓存的 EDNS(0) 参数（单趟零重复解码；未出现 OPT 或尚未读附加区时为 null）。
-    pub fn edns(self: *const SectionParser) ?Edns {
+    pub inline fn edns(self: *const SectionParser) ?Edns {
         return self.opt_edns;
+    }
+
+    /// 返回附加区已缓存 EDNS(0) 参数的只读指针（供栈敏感场景零拷贝传递，避免 112B `?Edns` 按值拷出）。
+    pub inline fn ednsPtr(self: *const SectionParser) ?*const Edns {
+        return if (self.opt_edns) |*e| e else null;
     }
 
     pub inline fn parseRData(self: *const SectionParser, rr: ResourceRecord) Error!RData {
@@ -155,7 +161,7 @@ pub const SectionParser = struct {
 
     /// 校验四个分区声明的记录均已按序消费完毕（未读完前置记录时返回 `error.InvalidRecordOrder`），
     /// 且报文末尾不存在未声明的残留字节（若有则返回 `error.TrailingBytes`）。
-    pub fn expectEnd(self: *const SectionParser) Error!void {
+    pub inline fn expectEnd(self: *const SectionParser) Error!void {
         if (self.qd_rem != 0 or self.an_rem != 0 or self.ns_rem != 0 or self.ar_rem != 0) {
             return error.InvalidRecordOrder;
         }
@@ -169,7 +175,7 @@ pub const Message = struct {
     buffer: []const u8, // 原始数据引用
 
     /// 初始化解析 (零分配)
-    pub fn parse(raw: []const u8) !Message {
+    pub inline fn parse(raw: []const u8) !Message {
         if (raw.len < 12) return error.PacketTooShort;
         // DNS 报文上限 65535（TCP 长度前缀为 u16；偏移/指针亦以 u16 计）。
         if (raw.len > 0xFFFF) return error.MessageTooLong;
@@ -199,7 +205,7 @@ pub const Message = struct {
     }
 
     /// 返回绑定本报文 Header 计数的严格四分区解析器。
-    pub fn sections(self: Message) SectionParser {
+    pub inline fn sections(self: Message) SectionParser {
         return .{
             .parser = Parser.init(self.buffer),
             .qd_rem = self.header.qdcount,
@@ -258,13 +264,6 @@ pub const Message = struct {
             pub const BUCKET_THRESHOLD: u8 = 16;
             const EMPTY_BUCKET: u8 = 0xFF;
 
-            const CompressionEntry = struct {
-                hash: u32,
-                pos: u16,
-                prev: u8,
-                bucket: u8,
-            };
-
             pub const Rrsig = RrsigSpec;
             pub const Nsec3 = Nsec3Spec;
 
@@ -289,8 +288,13 @@ pub const Message = struct {
             an: u16,
             ns: u16,
             ar: u16,
-            compression_table: [max_compression]CompressionEntry,
+            compression_hash: [max_compression]u16,
+            compression_pos: [max_compression]u16,
+            compression_prev: [max_compression]u8,
             compression_buckets: [BUCKET_COUNT]u8,
+            // 随 Builder 实例持有的解码与哈希暂存区（eBPF 下随 per-CPU map 驻留，不在 512B 栈上分配；CompactBuilder 下为 void 零字节）
+            wire_scratch: if (max_compression > 0) [MAX_NAME_LENGTH + 1]u8 else void,
+            hash_scratch: if (max_compression > 0) [16]u16 else void,
 
             pub inline fn init(dest: []u8) Error!Self {
                 return initFramed(dest, 0);
@@ -323,8 +327,12 @@ pub const Message = struct {
                     .an = 0,
                     .ns = 0,
                     .ar = 0,
-                    .compression_table = undefined,
+                    .compression_hash = undefined,
+                    .compression_pos = undefined,
+                    .compression_prev = undefined,
                     .compression_buckets = undefined,
+                    .wire_scratch = if (max_compression > 0) undefined else {},
+                    .hash_scratch = if (max_compression > 0) undefined else {},
                 };
             }
 
@@ -362,7 +370,7 @@ pub const Message = struct {
             }
 
             const Snapshot = struct {
-                pos: usize,
+                pos: u16,
                 first_unindexed_pos: u16,
                 last_wire_pos: u16,
                 compression_count: u8,
@@ -376,7 +384,7 @@ pub const Message = struct {
 
             inline fn snapshot(self: *const Self) Snapshot {
                 return .{
-                    .pos = self.pos,
+                    .pos = @intCast(self.pos),
                     .first_unindexed_pos = self.first_unindexed_pos,
                     .last_wire_pos = self.last_wire_pos,
                     .compression_count = self.compression_count,
@@ -393,8 +401,8 @@ pub const Message = struct {
                 if (max_compression > BUCKET_THRESHOLD and self.compression_count > BUCKET_THRESHOLD) {
                     while (self.compression_count > s.compression_count and self.compression_count > BUCKET_THRESHOLD) {
                         self.compression_count -= 1;
-                        const entry = self.compression_table[self.compression_count];
-                        self.compression_buckets[entry.bucket] = entry.prev;
+                        const b: u8 = @as(u8, @truncate(self.compression_hash[self.compression_count])) & BUCKET_MASK;
+                        self.compression_buckets[b] = self.compression_prev[self.compression_count];
                     }
                 }
                 self.compression_count = s.compression_count;
@@ -421,7 +429,7 @@ pub const Message = struct {
             }
 
             // 纯 64 位字宽混合哈希：与 Wyhash 同速且不使用 u128 乘法（避免 eBPF 后端报 __multi3 错误）。
-            inline fn hashWireSuffix(suffix_wire: []const u8) u32 {
+            inline fn hashWireSuffix(suffix_wire: []const u8) u16 {
                 const K: u64 = 0x517cc1b727220a95;
                 var h: u64 = suffix_wire.len;
                 var i: usize = 0;
@@ -437,7 +445,20 @@ pub const Message = struct {
                 while (i < suffix_wire.len) : (i += 1) {
                     h = (std.math.rotl(u64, h, 5) ^ suffix_wire[i]) *% K;
                 }
-                return @truncate(h ^ (h >> 32));
+                const folded: u32 = @truncate(h ^ (h >> 32));
+                return @truncate(folded ^ (folded >> 16));
+            }
+
+            inline fn eqlShort(a: []const u8, b: []const u8) bool {
+                if (a.len != b.len) return false;
+                var i: usize = 0;
+                while (i + 8 <= a.len) : (i += 8) {
+                    if (mem.readInt(u64, a[i..][0..8], .little) != mem.readInt(u64, b[i..][0..8], .little)) return false;
+                }
+                while (i < a.len) : (i += 1) {
+                    if (a[i] != b[i]) return false;
+                }
+                return true;
             }
 
             fn nameMatchesWireAt(self: *const Self, pos: u16, suffix_wire: []const u8) bool {
@@ -457,14 +478,14 @@ pub const Message = struct {
                     if (len > 63 or read + 1 + len > self.pos) return false;
                     const seg_len = 1 + @as(usize, len);
                     if (exp + seg_len > suffix_wire.len) return false;
-                    if (!mem.eql(u8, self.buf[read .. read + seg_len], suffix_wire[exp .. exp + seg_len])) return false;
+                    if (!eqlShort(self.buf[read .. read + seg_len], suffix_wire[exp .. exp + seg_len])) return false;
                     exp += seg_len;
                     read += seg_len;
                 }
                 return false;
             }
 
-            // 仅在目标线格式名已知不含 '.' 与 '\\' 时调用：mem.eql 命中即同时证明输入无转义且大小写精确一致。
+            // 仅在目标线格式名已知不含 '.' 与 '\\' 时调用：精确字节匹配即同时证明输入无转义且大小写精确一致。
             inline fn matchesCleanWireAt(self: *const Self, wire_pos: u16, name: []const u8) bool {
                 const s = if (name.len > 1 and name[name.len - 1] == '.') name[0 .. name.len - 1] else name;
                 if (s.len == 0) return false;
@@ -489,7 +510,7 @@ pub const Message = struct {
                     }
                     first = false;
                     if (n + len > s.len) return false;
-                    if (!mem.eql(u8, self.buf[r + 1 .. r + 1 + len], s[n .. n + len])) return false;
+                    if (!eqlShort(self.buf[r + 1 .. r + 1 + len], s[n .. n + len])) return false;
                     r += 1 + len;
                     n += len;
                 }
@@ -1135,7 +1156,16 @@ pub const Message = struct {
             }
 
             /// 从已解析请求报文 `msg_buf` 中直接回显一条 `Question`（支持压缩或未压缩 QNAME）。
-            pub fn addQuestionFrom(self: *Self, msg_buf: []const u8, q: Question) Error!void {
+            pub inline fn addQuestionFrom(self: *Self, msg_buf: []const u8, q: Question) Error!void {
+                if (max_compression == 0) return self.addQuestionFromInline(msg_buf, q);
+                return self.addQuestionFromOutOfLine(msg_buf, q);
+            }
+
+            noinline fn addQuestionFromOutOfLine(self: *Self, msg_buf: []const u8, q: Question) Error!void {
+                return self.addQuestionFromInline(msg_buf, q);
+            }
+
+            inline fn addQuestionFromInline(self: *Self, msg_buf: []const u8, q: Question) Error!void {
                 if (self.tsig_added or self.section != .question or self.an != 0 or self.ns != 0 or self.ar != 0) {
                     return Error.InvalidRecordOrder;
                 }
@@ -1191,19 +1221,7 @@ pub const Message = struct {
                     }
                 }
 
-                var wire: [MAX_NAME_LENGTH]u8 = undefined;
-                var cur = NameCursor.initInMessage(msg_buf, q.name_pos);
-                var wpos: usize = 0;
-                var n_labels: usize = 0;
-                while (try cur.next()) |lbl| {
-                    n_labels += 1;
-                    wire[wpos] = @intCast(lbl.len);
-                    @memcpy(wire[wpos + 1 ..][0..lbl.len], lbl);
-                    wpos += 1 + lbl.len;
-                }
-                if (cur.wire_end != q.qname_end_pos) return Error.InvalidOffset;
-                wire[wpos] = 0;
-                try self.writeDecodedWire(&wire, .{ .wire_len = wpos + 1, .n_labels = n_labels }, true);
+                try self.addQuestionNameCompressed(msg_buf, q.name_pos, q.qname_end_pos);
                 try self.ensureCapacity(4);
                 const p = self.pos;
                 mem.writeInt(u16, self.buf[p..][0..2], @backingInt(q.qtype), .big);
@@ -1212,7 +1230,73 @@ pub const Message = struct {
                 self.qd += 1;
             }
 
-            pub fn setEdns(self: *Self, edns: Edns) !void {
+            noinline fn copyPrefixOverlapSafe(dst: []u8, src: []const u8) void {
+                const d_addr = @intFromPtr(dst.ptr);
+                const s_addr = @intFromPtr(src.ptr);
+                if (d_addr < s_addr) {
+                    mem.copyForwards(u8, dst, src);
+                } else if (d_addr > s_addr) {
+                    mem.copyBackwards(u8, dst, src);
+                }
+            }
+
+            noinline fn addQuestionNameCompressed(self: *Self, msg_buf: []const u8, name_pos: usize, qname_end_pos: usize) Error!void {
+                if (max_compression == 0) {
+                    var cur = NameCursor.initInMessage(msg_buf, name_pos);
+                    const start = self.pos;
+                    const cap = self.buf.len -| self.reserved_bytes;
+                    var wpos: usize = 0;
+                    var prefix_len: usize = 0;
+                    var prefix_flushed = false;
+                    while (try cur.step(false, true, false)) |lbl| {
+                        if (!prefix_flushed) {
+                            if (cur.jumps == 0) {
+                                prefix_len += 1 + lbl.len;
+                                wpos = prefix_len;
+                                continue;
+                            }
+                            prefix_flushed = true;
+                            if (start + prefix_len <= cap and prefix_len > 0) {
+                                copyPrefixOverlapSafe(self.buf[start..][0..prefix_len], msg_buf[name_pos..][0..prefix_len]);
+                            }
+                        }
+                        if (start + wpos + 1 + lbl.len <= cap) {
+                            self.buf[start + wpos] = @intCast(lbl.len);
+                            for (lbl, 0..) |b, k| self.buf[start + wpos + 1 + k] = b;
+                        }
+                        wpos += 1 + lbl.len;
+                    }
+                    if (cur.wire_end != qname_end_pos) return Error.InvalidOffset;
+                    try self.ensureCapacity(wpos + 1);
+                    if (!prefix_flushed and prefix_len > 0) {
+                        copyPrefixOverlapSafe(self.buf[start..][0..prefix_len], msg_buf[name_pos..][0..prefix_len]);
+                    }
+                    self.buf[start + wpos] = 0;
+                    self.pos = start + wpos + 1;
+                    if (wpos > 0) self.recordWrittenName(start, isWireClean(self.buf[start .. start + wpos]));
+                    return;
+                }
+
+                const wire: *[MAX_NAME_LENGTH]u8 = self.wire_scratch[0..MAX_NAME_LENGTH];
+                var cur = NameCursor.initInMessage(msg_buf, name_pos);
+                var wpos: usize = 0;
+                var n_labels: usize = 0;
+                while (try cur.step(false, true, false)) |lbl| {
+                    n_labels += 1;
+                    wire[wpos] = @intCast(lbl.len);
+                    for (lbl, 0..) |b, k| wire[wpos + 1 + k] = b;
+                    wpos += 1 + lbl.len;
+                }
+                if (cur.wire_end != qname_end_pos) return Error.InvalidOffset;
+                wire[wpos] = 0;
+                try self.writeDecodedWire(wire, .{ .wire_len = @intCast(wpos + 1), .n_labels = @intCast(n_labels) }, true);
+            }
+
+            pub inline fn setEdns(self: *Self, edns: Edns) !void {
+                return self.setEdnsPtr(&edns);
+            }
+
+            pub fn setEdnsPtr(self: *Self, edns: *const Edns) !void {
                 if (self.tsig_added) return Error.InvalidRecordOrder;
                 if (self.opt_added) return Error.MultipleOptRecords;
                 const opt_len = try edns.wireLen();
@@ -1226,7 +1310,7 @@ pub const Message = struct {
                 if (self.reserved_bytes == 0) return Error.InvalidRecordOrder;
                 const opt_len = try edns.wireLen();
                 if (opt_len > self.buf.len -| self.pos) return Error.BufferTooSmall;
-                try encodeOptRecord(self.buf[self.buf.len - opt_len .. self.buf.len], edns);
+                try encodeOptRecord(self.buf[self.buf.len - opt_len .. self.buf.len], &edns);
                 self.reserved_bytes = @intCast(opt_len);
             }
 
@@ -1252,7 +1336,7 @@ pub const Message = struct {
                     @intFromPtr(b.ptr) < @intFromPtr(a.ptr) + a.len;
             }
 
-            fn encodeOptRecord(dest: []u8, edns: Edns) Error!void {
+            fn encodeOptRecord(dest: []u8, edns: *const Edns) Error!void {
                 if (dest.len < 11 or dest.len - 11 > 0xFFFF) return Error.InvalidRData;
                 if ((edns.preserve_raw_options and slicesOverlap(dest, edns.options_raw)) or
                     slicesOverlap(dest, edns.extra_options))
@@ -1357,7 +1441,7 @@ pub const Message = struct {
                 if (self.opt_added) return Error.MultipleOptRecords;
                 const opt_len = try edns.wireLen();
                 try self.ensureCapacity(opt_len);
-                try encodeOptRecord(self.buf[self.pos..][0..opt_len], edns);
+                try encodeOptRecord(self.buf[self.pos..][0..opt_len], &edns);
                 const explicit_additional = (self.section == .additional) and !self.implicit_opt_section;
                 self.opt_added = true;
                 try self.setSection(.additional);
@@ -1389,32 +1473,29 @@ pub const Message = struct {
                 self.countRecord();
             }
 
-            fn insertCompressionEntry(self: *Self, h: u32, pos: usize) void {
+            fn insertCompressionEntry(self: *Self, h: u16, pos: usize) void {
                 if (max_compression == 0 or self.compression_count >= max_compression or pos > MAX_POINTER_OFFSET) return;
                 const bucket: u8 = if (BUCKET_COUNT > 0) @as(u8, @truncate(h)) & BUCKET_MASK else 0;
                 const idx = self.compression_count;
                 if (BUCKET_COUNT > 0 and idx == BUCKET_THRESHOLD) {
                     self.compression_buckets = @splat(EMPTY_BUCKET);
                     for (0..BUCKET_THRESHOLD) |j| {
-                        const b = self.compression_table[j].bucket;
-                        self.compression_table[j].prev = self.compression_buckets[b];
+                        const b: u8 = @as(u8, @truncate(self.compression_hash[j])) & BUCKET_MASK;
+                        self.compression_prev[j] = self.compression_buckets[b];
                         self.compression_buckets[b] = @intCast(j);
                     }
                 }
                 const prev = if (BUCKET_COUNT > 0 and idx >= BUCKET_THRESHOLD) self.compression_buckets[bucket] else EMPTY_BUCKET;
-                self.compression_table[idx] = .{
-                    .hash = h,
-                    .pos = @intCast(pos),
-                    .prev = prev,
-                    .bucket = bucket,
-                };
+                self.compression_hash[idx] = h;
+                self.compression_pos[idx] = @intCast(pos);
+                self.compression_prev[idx] = prev;
                 if (BUCKET_COUNT > 0 and idx >= BUCKET_THRESHOLD) {
                     self.compression_buckets[bucket] = idx;
                 }
                 self.compression_count = idx + 1;
             }
 
-            fn flushFirstUnindexed(self: *Self) void {
+            inline fn flushFirstUnindexed(self: *Self) void {
                 if (max_compression == 0 or self.first_unindexed_pos == 0) return;
                 const start: usize = self.first_unindexed_pos;
                 self.first_unindexed_pos = 0;
@@ -1438,19 +1519,20 @@ pub const Message = struct {
 
             inline fn registerWireSuffixes(
                 self: *Self,
-                wire_no_root: []const u8,
+                wire_no_root_len: usize,
                 max_labels: usize,
-                cached_hashes: ?*const [16]u32,
                 start: usize,
+                use_cached: bool,
             ) void {
                 if (max_compression == 0) return;
+                const wire_no_root = self.wire_scratch[0..wire_no_root_len];
                 var off: usize = 0;
                 var k: usize = 0;
                 while (off < wire_no_root.len and k < max_labels) : (k += 1) {
                     const pos = start + off;
                     if (pos > MAX_POINTER_OFFSET or self.compression_count >= max_compression) return;
-                    const h = if (cached_hashes != null and k < 16)
-                        cached_hashes.?[k]
+                    const h = if (use_cached and k < 16)
+                        self.hash_scratch[k]
                     else
                         hashWireSuffix(wire_no_root[off..]);
                     self.insertCompressionEntry(h, pos);
@@ -1483,7 +1565,7 @@ pub const Message = struct {
             fn writeDecodedWire(
                 self: *Self,
                 wire: *const [MAX_NAME_LENGTH]u8,
-                decoded: DecodedPresentationName,
+                decoded: CompactDecodedName,
                 allow_compress: bool,
             ) Error!void {
                 if (decoded.n_labels == 0) {
@@ -1494,14 +1576,13 @@ pub const Message = struct {
                 }
 
                 const wire_no_root = wire[0 .. decoded.wire_len - 1];
-                const is_clean = isWireClean(wire_no_root);
 
                 if (max_compression == 0 or (self.compression_count == 0 and self.first_unindexed_pos == 0)) {
                     const start = self.pos;
                     try self.ensureCapacity(decoded.wire_len);
                     @memcpy(self.buf[start..][0..decoded.wire_len], wire[0..decoded.wire_len]);
                     self.pos = start + decoded.wire_len;
-                    self.recordWrittenName(start, is_clean);
+                    self.recordWrittenName(start, isWireClean(wire_no_root));
                     return;
                 }
 
@@ -1509,31 +1590,35 @@ pub const Message = struct {
 
                 const start = self.pos;
 
-                if (allow_compress and self.compression_count > 0) {
-                    var suffix_hashes: [16]u32 = undefined;
+                if (max_compression > 0 and allow_compress and self.compression_count > 0) {
                     var off: usize = 0;
                     var k: usize = 0;
                     while (off < wire_no_root.len) : (k += 1) {
                         const suffix = wire_no_root[off..];
                         const suffix_hash = hashWireSuffix(suffix);
-                        if (k < 16) suffix_hashes[k] = suffix_hash;
+                        if (k < 16) self.hash_scratch[k] = suffix_hash;
 
                         var matched_pos: ?u16 = null;
                         if (BUCKET_COUNT == 0 or self.compression_count <= BUCKET_THRESHOLD) {
-                            for (self.compression_table[0..self.compression_count]) |entry| {
-                                if (entry.hash == suffix_hash and self.nameMatchesWireAt(entry.pos, suffix)) {
-                                    matched_pos = entry.pos;
-                                    break;
+                            for (0..self.compression_count) |idx| {
+                                if (self.compression_hash[idx] == suffix_hash) {
+                                    const entry_pos = self.compression_pos[idx];
+                                    if (self.nameMatchesWireAt(entry_pos, suffix)) {
+                                        matched_pos = entry_pos;
+                                        break;
+                                    }
                                 }
                             }
                         } else {
                             const bucket: u8 = @as(u8, @truncate(suffix_hash)) & BUCKET_MASK;
                             var idx = self.compression_buckets[bucket];
-                            while (idx != EMPTY_BUCKET) : (idx = self.compression_table[idx].prev) {
-                                const entry = self.compression_table[idx];
-                                if (entry.hash == suffix_hash and self.nameMatchesWireAt(entry.pos, suffix)) {
-                                    matched_pos = entry.pos;
-                                    break;
+                            while (idx != EMPTY_BUCKET) : (idx = self.compression_prev[idx]) {
+                                if (self.compression_hash[idx] == suffix_hash) {
+                                    const entry_pos = self.compression_pos[idx];
+                                    if (self.nameMatchesWireAt(entry_pos, suffix)) {
+                                        matched_pos = entry_pos;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1547,7 +1632,8 @@ pub const Message = struct {
                             self.buf[start + prefix_bytes] = 0xC0 | @as(u8, @intCast(target_pos >> 8));
                             self.buf[start + prefix_bytes + 1] = @as(u8, @intCast(target_pos & 0xFF));
                             self.pos = start + prefix_bytes + 2;
-                            self.registerWireSuffixes(wire_no_root, k, &suffix_hashes, start);
+                            self.registerWireSuffixes(wire_no_root.len, k, start, true);
+                            const is_clean = isWireClean(wire_no_root);
                             if (prefix_bytes > 0 and start <= MAX_POINTER_OFFSET) {
                                 self.last_wire_pos = @intCast(start);
                                 self.last_wire_clean = is_clean;
@@ -1563,16 +1649,16 @@ pub const Message = struct {
                     try self.ensureCapacity(decoded.wire_len);
                     @memcpy(self.buf[start..][0..decoded.wire_len], wire[0..decoded.wire_len]);
                     self.pos = start + decoded.wire_len;
-                    self.registerWireSuffixes(wire_no_root, decoded.n_labels, &suffix_hashes, start);
-                    self.recordWrittenName(start, is_clean);
+                    self.registerWireSuffixes(wire_no_root.len, decoded.n_labels, start, true);
+                    self.recordWrittenName(start, isWireClean(wire_no_root));
                     return;
                 }
 
                 try self.ensureCapacity(decoded.wire_len);
                 @memcpy(self.buf[start..][0..decoded.wire_len], wire[0..decoded.wire_len]);
                 self.pos = start + decoded.wire_len;
-                self.registerWireSuffixes(wire_no_root, decoded.n_labels, null, start);
-                self.recordWrittenName(start, is_clean);
+                self.registerWireSuffixes(wire_no_root.len, decoded.n_labels, start, false);
+                self.recordWrittenName(start, isWireClean(wire_no_root));
             }
 
             inline fn emitPointer(self: *Self, target_pos: u16) Error!void {
@@ -1617,10 +1703,20 @@ pub const Message = struct {
                 return true;
             }
 
-            fn writeNameSlow(self: *Self, name: []const u8, allow_compress: bool) Error!void {
-                var wire: [MAX_NAME_LENGTH]u8 = undefined;
-                const decoded = try decodePresentationWire(name, &wire);
-                return self.writeDecodedWire(&wire, decoded, allow_compress);
+            inline fn writeNameSlow(self: *Self, name: []const u8, allow_compress: bool) Error!void {
+                if (max_compression == 0) {
+                    const start = self.pos;
+                    const cap = self.buf.len -| self.reserved_bytes;
+                    const decoded = try decodePresentationSlice(name, self.buf[start..cap]);
+                    self.pos = start + decoded.wire_len;
+                    if (decoded.n_labels > 0) {
+                        self.recordWrittenName(start, isWireClean(self.buf[start .. start + decoded.wire_len - 1]));
+                    }
+                    return;
+                }
+                const wire: *[MAX_NAME_LENGTH]u8 = self.wire_scratch[0..MAX_NAME_LENGTH];
+                const decoded = try decodePresentationCompact(name, wire);
+                return self.writeDecodedWire(wire, decoded, allow_compress);
             }
 
             /// 写入域名，支持压缩指针（基于线格式后缀统一支持普通名与 RFC 1035 §5.1 转义名压缩）。
@@ -2856,7 +2952,7 @@ test "Message.Builder compression verifies bytes on hash collision" {
     // 伪造 hash 碰撞：把所有压缩项的 hash 改成 "bar.example" 线格式后缀的 hash，
     // 但它们的 pos 仍指向 "foo.example"/"example"。
     const collide = Message.Builder.hashWireSuffix("\x03bar\x07example");
-    for (builder.compression_table[0..builder.compression_count]) |*e| e.hash = collide;
+    for (builder.compression_hash[0..builder.compression_count]) |*h| h.* = collide;
 
     // 第二条：owner "bar.example" —— hash 命中被篡改项，但字节不符，
     // 必须写完整名字而非坏指针（偏移 39 开始）。
