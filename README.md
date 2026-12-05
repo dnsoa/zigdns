@@ -448,8 +448,14 @@ zig build example-records   # All record types
 ## Building and Testing
 
 ```bash
-# Run tests
+# Run tests (includes bpfel-freestanding ELF stack & external-symbol verification)
 zig build test
+
+# Compile bpfel-freestanding object and verify <=512B call-graph stack & zero external symbols
+zig build bpf
+
+# Run benchmarks (ReleaseFast)
+zig build bench
 
 # Run specific test file
 zig test src/header.zig
@@ -463,8 +469,9 @@ zig test src/rdata.zig
 
 - `Header` - DNS message header (`packed struct(u96)`, host-endian `u16` fields; serialize via `Header.decode` / `Header.encode`)
 - `Message` - Zero-copy UDP / TCP (`parseTcp`, `parseTcpFrame`) message wrapper with `sections()` and `findEdns()`
-- `SectionParser` - Header-bound strict four-section parser with atomic error rollback, `skip*()` helpers, cached `edns()`, `parseRData`, `parseUpdateRData`, and `expectEnd()`
-- `Message.Builder` - Zero-allocation UDP / TCP packet builder (`init`, `initTcp`, `reset`, `setEdns`, `flushEdns`, `addQuestionFrom`)
+- `SectionParser` - Header-bound strict four-section parser with atomic error rollback, `skip*()` helpers, cached `edns()` / `ednsPtr()`, `parseRData`, `parseUpdateRData`, and `expectEnd()`
+- `Message.Builder` (`CustomBuilder(128)`) - Zero-allocation UDP / TCP packet builder with full 128-entry suffix compression table (`init`, `initTcp`, `reset`, `setEdns`, `setEdnsPtr`, `flushEdns`, `addQuestionFrom`)
+- `Message.CompactBuilder` (`CustomBuilder(0)`) - 64-byte stack-resident builder without hash-table storage (still compresses repeated QNAME / last owner via `0xC0XX`), tailored for Linux eBPF/XDP 512-byte stacks
 - `MessageParser` - Low-level incremental packet cursor (`questions`, `resourceRecords`, `consumeEdns`, `findEdns`, `nameEqualsAt`, `formatNameAt`, `parseRData`, `parseUpdateRData`)
 - `Edns` - Unified EDNS(0) parameters for parsing (`fromOpt`, `optionsIterator`) and building (`setEdns`, `addOptRecord`, `preservingOptions`, `withPreservedOptions`)
 - `Name`, `NameCursor`, `NameIterator` - Zero-copy wire name reference, unified pointer-following cursor, and label iterator
@@ -474,14 +481,14 @@ zig test src/rdata.zig
 ### Enums & Helpers
 
 - `Type`, `Class`, `Opcode`, `Rcode`, `ExtendedRcode`, `OptionCode`, `SvcParamKey`, `Section`, `Error`
-- `formatDnsName`, `formatDnsNameInMessage`, `DecodedPresentationName`, `decodePresentationName`, `skipName`, `validateMessageOffset`
+- `formatDnsName`, `formatDnsNameInMessage`, `DecodedPresentationName`, `decodePresentationName`, `decodePresentationWire`, `decodePresentationSlice`, `skipName`, `validateMessageOffset`
 - `canonicalCompare`, `canonicalCompareWire`, `keyTag`, `serialCompare`, `validateSvcParams`, `validateTypeBitmap`, `parseOptOptions`, `validateOptOptionsForEncode`, `parseECS`, `parseCookie`
 
 ## Performance
 
 Zero-copy design means:
 - **No heap allocation** during parsing or encoding
-- **Minimal memory overhead** - only stores positions and lengths
+- **Minimal memory overhead** - only stores positions and lengths (`NameCursor` = 64 B, `CompactBuilder` = 64 B)
 - **Cache-friendly** - sequential access to packet buffer
 
 Indicative figures from `zig build bench` (ReleaseFast, single dev machine — run it
@@ -489,37 +496,48 @@ on your own hardware, these are not authoritative):
 
 | Operation | ~ns/op |
 |-----------|-------:|
-| Decode header | 0.6 |
+| Decode header | 0.5 |
 | Parse one question (uncompressed name) | 4.7 |
 | Skip question + parse one answer (compressed owner) | 11 |
-| Iterate a qname (labels) | 7 |
-| Compare a compressed name (`nameEqualsAt`) | 11 |
+| Iterate a qname (labels) | 6.4 |
+| Compare a compressed name (`nameEqualsAt`) | 10 |
 | Format a compressed name (dotted) | 17 |
-| Find OPT / `findEdns` (OPT+ECS+Cookie, one scan) | 16–25 |
-| Encode a query | 13 |
-| Encode a response with compression | 89 |
+| Find OPT / `findEdns` (OPT+ECS+Cookie, one scan) | 18–25 |
+| Encode a query | 11 |
+| Encode a multi-record response from strings (`Builder`) | 34 |
+| Parse + echo question + 2×A compressed response (`CompactBuilder`) | 43 |
 
-Skipping a name now **follows and validates** its compression pointers instead of
+Skipping a name **follows and validates** its compression pointers instead of
 accepting "+2 bytes and done", so a fast-path server that only skips rejects the same
 malformed names that `formatNameAt` does. That costs roughly 7 ns per compressed name
-compared to the old unchecked skip; names without pointers are unaffected.
+compared to an unchecked skip; names without pointers are unaffected.
 
-On server fast paths prefer comparing names (`nameEqualsAt`) or scanning EDNS with the
-single-pass `findEdns` over formatting names to strings.
+On server fast paths prefer comparing names (`nameEqualsAt`), echoing questions via
+`addQuestionFrom`, or scanning EDNS with single-pass `findEdns` over formatting names to strings.
 
 ### DPDK / eBPF integration
 
-The library never allocates and operates entirely over a caller-provided `[]const u8`,
-so it drops straight into packet-processing fast paths:
+The library never allocates, emits zero undefined external symbols (`SHN_UNDEF == 0`, no `__multi3`
+or `memcpy`) on `bpfel-freestanding`, and stays within the Linux eBPF/XDP 512-byte cumulative
+`BPF_PSEUDO_CALL` stack limit — both enforced automatically in CI by `zig build bpf` (`src/bpf_verify.zig`):
 
 ```zig
-// DNS payload lives at some offset inside an mbuf / packet buffer — pass the slice, no copy:
-const message = try dns.Message.parse(pkt[udp_payload_off..]);
-// or for DNS-over-TCP framing: dns.Message.parseTcp(pkt[tcp_payload_off..]);
-
-// Burst model: just loop over the RX burst; each parse is independent and allocation-free.
+// DPDK RX burst: pass the UDP payload slice directly, zero allocation:
 for (burst[0..n]) |pkt| { handle(try dns.Message.parse(dnsPayload(pkt))); }
+
+// eBPF / XDP in-place reply using 64-byte stack-resident CompactBuilder:
+const req = try dns.Message.parse(xdp_payload[0..query_len]);
+var mp = dns.MessageParser.init(req.buffer);
+const q = (try mp.nextQuestion()) orelse return error.InvalidQuestion;
+
+var rb = try dns.Message.CompactBuilder.init(xdp_payload); // in-place over XDP packet buffer
+try rb.addQuestionFrom(req.buffer, q);                     // zero-copy when offset matches
+try rb.addARecord("www.example.com", 60, .{ 93, 184, 216, 34 });
+const reply = rb.finish(.{ .id = req.header.id, .rd = req.header.rd, .qr = 1, .aa = 1 });
 ```
+
+For full multi-name suffix compression in eBPF (`Message.Builder`, ~1.06 KB), place the
+`Builder` inside a `BPF_MAP_TYPE_PERCPU_ARRAY` scratch slot and call `builder.reset(buf)` per packet.
 
 Note: parsing assumes a single **contiguous** buffer. For multi-segment (scatter-gather)
 mbuf chains, linearize the DNS payload first (nearly all DNS messages fit one segment).

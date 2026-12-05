@@ -9,6 +9,8 @@ pub const formatDnsName = @import("name.zig").formatDnsName;
 pub const formatDnsNameInMessage = @import("name.zig").formatDnsNameInMessage;
 pub const DecodedPresentationName = @import("name.zig").DecodedPresentationName;
 pub const decodePresentationName = @import("name.zig").decodePresentationName;
+pub const decodePresentationWire = @import("name.zig").decodePresentationWire;
+pub const decodePresentationSlice = @import("name.zig").decodePresentationSlice;
 pub const validateMessageOffset = @import("name.zig").validateMessageOffset;
 pub const canonicalCompareWire = @import("name.zig").canonicalCompareWire;
 pub const MESSAGE_POINTER_FLOOR = @import("name.zig").MESSAGE_POINTER_FLOOR;
@@ -24,6 +26,8 @@ pub const CookieData = @import("types.zig").CookieData;
 pub const serialCompare = @import("types.zig").serialCompare;
 
 pub const Message = @import("message.zig").Message;
+pub const CompactBuilder = Message.CompactBuilder;
+pub const CustomBuilder = Message.CustomBuilder;
 pub const Section = @import("message.zig").Section;
 pub const SectionParser = @import("message.zig").SectionParser;
 pub const Edns = @import("message.zig").Edns;

@@ -93,6 +93,11 @@ pub const OptOptions = struct {
 /// - 多条 ECS：本库严格策略直接返回 error.MalformedECS，避免多子网歧义（非 RFC 强制）。
 pub fn parseOptOptions(rdata: []const u8) !OptOptions {
     var out = OptOptions{ .raw = rdata };
+    try parseOptOptionsInto(rdata, &out.ecs, &out.cookie);
+    return out;
+}
+
+pub fn parseOptOptionsInto(rdata: []const u8, out_ecs: *?ECSData, out_cookie: *?CookieData) Error!void {
     var pos: usize = 0;
     while (pos + 4 <= rdata.len) {
         const code = (@as(u16, rdata[pos]) << 8) | rdata[pos + 1];
@@ -104,15 +109,14 @@ pub fn parseOptOptions(rdata: []const u8) !OptOptions {
         pos += len;
 
         if (code == @backingInt(OptionCode.ECS)) {
-            if (out.ecs != null) return error.MalformedECS;
-            out.ecs = try parseECSOption(payload);
+            if (out_ecs.* != null) return error.MalformedECS;
+            out_ecs.* = try parseECSOption(payload);
         } else if (code == @backingInt(OptionCode.COOKIE)) {
-            if (out.cookie == null) out.cookie = try parseCookieOption(payload);
+            if (out_cookie.* == null) out_cookie.* = try parseCookieOption(payload);
         }
     }
     // 残尾字节不足以构成 TLV 头 -> 畸形 OPT，不得当成"无该选项"。
     if (pos != rdata.len) return error.InvalidRData;
-    return out;
 }
 
 pub const OptEncodeValidation = struct {
@@ -511,6 +515,7 @@ pub const RData = union(enum) {
     pub fn parse(rtype: Type, msg: []const u8, rdata_offset: usize, rdlength: u16) Error!RData {
         if (rdata_offset > msg.len or rdlength > msg.len - rdata_offset) return error.PacketTooShort;
         const data = msg[rdata_offset..][0..rdlength];
+        const standalone = rdata_offset < POINTER_FLOOR;
         return switch (rtype) {
             .A => {
                 if (data.len != 4) return error.InvalidRData;
@@ -528,7 +533,7 @@ pub const RData = union(enum) {
                 var pos: usize = 0;
                 try advanceName(msg, rdata_offset, data, &pos);
                 if (pos != data.len) return error.InvalidRData; // 名字须精确覆盖 RDATA
-                const name = Name{ .buffer = msg, .offset = rdata_offset };
+                const name = Name{ .buffer = msg, .offset = rdata_offset, .allow_header_start = standalone };
                 return switch (rtype) {
                     .NS => RData{ .NS = name },
                     .CNAME => RData{ .CNAME = name },
@@ -538,10 +543,11 @@ pub const RData = union(enum) {
             },
             .DNAME => {
                 // RFC 6672 §2.1 / RFC 3597 §4: DNAME target 不得压缩，且须精确覆盖 RDATA。
+                if (msg.len > 0xFFFF) return error.MessageTooLong;
                 var pos: usize = 0;
                 try advanceNameNoPointer(data, &pos);
                 if (pos != data.len) return error.InvalidRData;
-                return RData{ .DNAME = .{ .buffer = msg, .offset = rdata_offset } };
+                return RData{ .DNAME = .{ .buffer = msg, .offset = rdata_offset, .allow_header_start = standalone } };
             },
             .HINFO => {
                 // RFC 1035 §3.3.2 / RFC 8482: CPU <character-string> + OS <character-string>。
@@ -564,7 +570,7 @@ pub const RData = union(enum) {
                 if (pos != data.len) return error.InvalidRData; // exchange 须精确覆盖 RDATA
                 return RData{ .MX = .{
                     .preference = preference,
-                    .exchange = Name{ .buffer = msg, .offset = rdata_offset + 2 },
+                    .exchange = Name{ .buffer = msg, .offset = rdata_offset + 2, .allow_header_start = standalone },
                 } };
             },
             .TXT => {
@@ -593,8 +599,8 @@ pub const RData = union(enum) {
                 const expire = mem.readInt(u32, data[pos + 12 ..][0..4], .big);
                 const minimum = mem.readInt(u32, data[pos + 16 ..][0..4], .big);
                 return RData{ .SOA = .{
-                    .mname = Name{ .buffer = msg, .offset = mname_off },
-                    .rname = Name{ .buffer = msg, .offset = rname_off },
+                    .mname = Name{ .buffer = msg, .offset = mname_off, .allow_header_start = standalone },
+                    .rname = Name{ .buffer = msg, .offset = rname_off, .allow_header_start = rname_off < POINTER_FLOOR },
                     .serial = serial,
                     .refresh = refresh,
                     .retry = retry,
@@ -610,11 +616,12 @@ pub const RData = union(enum) {
                 var pos: usize = 6;
                 try advanceName(msg, rdata_offset, data, &pos);
                 if (pos != data.len) return error.InvalidRData; // target 须精确覆盖 RDATA
+                const target_off = rdata_offset + 6;
                 return RData{ .SRV = .{
                     .priority = priority,
                     .weight = weight,
                     .port = port,
-                    .target = Name{ .buffer = msg, .offset = rdata_offset + 6 },
+                    .target = Name{ .buffer = msg, .offset = target_off, .allow_header_start = target_off < POINTER_FLOOR },
                 } };
             },
             .CAA => {
@@ -635,6 +642,7 @@ pub const RData = union(enum) {
             },
             .SVCB, .HTTPS => {
                 // RFC 9460 §2.2 / §2.4.2: SvcPriority(2) + TargetName + SvcParams。
+                if (msg.len > 0xFFFF) return error.MessageTooLong;
                 if (data.len < 2) return error.InvalidRData;
                 const priority = mem.readInt(u16, data[0..2], .big);
                 var pos: usize = 2;
@@ -650,7 +658,7 @@ pub const RData = union(enum) {
                 };
                 const svcb = SvcbData{
                     .priority = priority,
-                    .target = Name{ .buffer = msg, .offset = rdata_offset + 2 },
+                    .target = Name{ .buffer = msg, .offset = rdata_offset + 2, .allow_header_start = standalone },
                     .params = params,
                 };
                 return switch (rtype) {
@@ -710,6 +718,7 @@ pub const RData = union(enum) {
             },
             .RRSIG => {
                 // 固定字段 18 字节 + signer name + 非空 signature（RFC 4034 §3.1）。
+                if (msg.len > 0xFFFF) return error.MessageTooLong;
                 if (data.len < 18) return error.InvalidRData;
                 const labels = data[3];
                 if (labels > 127) return error.InvalidRData; // 255 字节域名最多含 127 个非根标签
@@ -724,18 +733,19 @@ pub const RData = union(enum) {
                     .expiration = mem.readInt(u32, data[8..12], .big),
                     .inception = mem.readInt(u32, data[12..16], .big),
                     .key_tag = mem.readInt(u16, data[16..18], .big),
-                    .signer = Name{ .buffer = msg, .offset = rdata_offset + 18 },
+                    .signer = Name{ .buffer = msg, .offset = rdata_offset + 18, .allow_header_start = standalone },
                     .signature = data[pos..],
                 } };
             },
             .NSEC => {
                 // next_domain name + 类型位图（RFC 4034 §4.1）。
+                if (msg.len > 0xFFFF) return error.MessageTooLong;
                 var pos: usize = 0;
                 try advanceNameNoPointer(data, &pos); // next_domain 不得压缩（RFC 4034 §4.1.1）
                 // RFC 4034 §4.1.2: NSEC 位图至少包含一个非空窗口块。
                 try validateTypeBitmap(data[pos..], false);
                 return RData{ .NSEC = .{
-                    .next_domain = Name{ .buffer = msg, .offset = rdata_offset },
+                    .next_domain = Name{ .buffer = msg, .offset = rdata_offset, .allow_header_start = standalone },
                     .types = .{ .raw = data[pos..] },
                 } };
             },
@@ -1619,4 +1629,28 @@ test "RData.parseUpdate handles RFC 2136 CLASS NONE/ANY prerequisites and update
     try std.testing.expectError(error.InvalidType, RData.parseUpdate(.AXFR, c_any, "", 0, 0));
     try std.testing.expectError(error.InvalidType, RData.parseUpdate(.TSIG, c_none, "", 0, 0));
     try std.testing.expectError(error.PacketTooShort, RData.parseUpdate(.A, c_any, "", 1, 0));
+}
+
+test "RData.parse standalone RDATA slices resolve returned Name fields and enforce 64KiB cap" {
+    var nbuf: [256]u8 = undefined;
+
+    const svcb_rdata = "\x00\x00\x03svc\x07example\x03net\x00";
+    const svcb = try RData.parse(.SVCB, svcb_rdata, 0, svcb_rdata.len);
+    try std.testing.expectEqualStrings("svc.example.net", try svcb.SVCB.target.str(&nbuf));
+
+    const short_dname = "\x03com\x00";
+    const dname = try RData.parse(.DNAME, short_dname, 0, short_dname.len);
+    try std.testing.expectEqualStrings("com", try dname.DNAME.str(&nbuf));
+
+    const short_cname = "\x01a\x03com\x00";
+    const cname = try RData.parse(.CNAME, short_cname, 0, short_cname.len);
+    try std.testing.expectEqualStrings("a.com", try cname.CNAME.str(&nbuf));
+    try std.testing.expectEqual(std.math.Order.gt, try cname.CNAME.canonicalCompare(dname.DNAME));
+
+    const big = try std.testing.allocator.alloc(u8, 70000);
+    defer std.testing.allocator.free(big);
+    @memset(big, 0);
+    @memcpy(big[20..25], "\x03com\x00");
+    try std.testing.expectError(error.MessageTooLong, RData.parse(.CNAME, big, 20, 5));
+    try std.testing.expectError(error.MessageTooLong, RData.parse(.DNAME, big, 20, 5));
 }
